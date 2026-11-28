@@ -167,23 +167,6 @@ module.exports = (app) => {
           avisos: [],
         };
 
-        // --- Comisión y financiación (vienen juntas en el mismo llamado) ---
-        try {
-          const r = await axios.get(`${API}/sites/MLA/listing_prices`, {
-            ...auth,
-            params: { price: b.price, category_id: b.category_id, listing_type_id: b.listing_type_id },
-          });
-          const d = Array.isArray(r.data) ? r.data[0] : r.data;
-          const det = d?.sale_fee_details || {};
-          // percentage_fee = meli_percentage_fee + financing_add_on_fee
-          p.cargo_venta_pct = det.meli_percentage_fee ?? det.percentage_fee ?? null;
-          p.financiacion_pct = det.financing_add_on_fee ?? 0;
-          p.cargo_fijo = det.fixed_fee ?? 0;
-          p.comision_total = d?.sale_fee_amount ?? null;
-        } catch (e) {
-          p.avisos.push('No se pudo leer la comisión: ' + (e.response?.data?.message || e.message));
-        }
-
         // --- Costo de envío que paga el vendedor ---
         try {
           const params = {
@@ -206,6 +189,29 @@ module.exports = (app) => {
           };
         } catch (e) {
           p.avisos.push('No se pudo calcular el envío: ' + (e.response?.data?.message || e.message));
+        }
+
+        // --- Comisión y financiación (vienen juntas en el mismo llamado) ---
+        // El cargo fijo depende del PESO (obligatorio en Argentina): por eso va después del envío,
+        // que es el llamado que informa el peso facturable. Sin peso, ML responde el tramo más bajo.
+        try {
+          const r = await axios.get(`${API}/sites/MLA/listing_prices`, {
+            ...auth,
+            params: {
+              price: b.price, category_id: b.category_id, listing_type_id: b.listing_type_id,
+              shipping_mode: 'me2', logistic_type: b.shipping?.logistic_type || 'drop_off',
+              ...(p.envio_detalle?.peso_facturable > 0 ? { billable_weight: p.envio_detalle.peso_facturable } : {}),
+            },
+          });
+          const d = Array.isArray(r.data) ? r.data[0] : r.data;
+          const det = d?.sale_fee_details || {};
+          // percentage_fee = meli_percentage_fee + financing_add_on_fee
+          p.cargo_venta_pct = det.meli_percentage_fee ?? det.percentage_fee ?? null;
+          p.financiacion_pct = det.financing_add_on_fee ?? 0;
+          p.cargo_fijo = det.fixed_fee ?? 0;
+          p.comision_total = d?.sale_fee_amount ?? null;
+        } catch (e) {
+          p.avisos.push('No se pudo leer la comisión: ' + (e.response?.data?.message || e.message));
         }
 
         // --- Promociones: aplicada (started) vs ofrecida (candidate) ---
@@ -314,11 +320,29 @@ module.exports = (app) => {
       const logistic = b.shipping?.logistic_type || 'drop_off';
 
       const resultado = await enTandas(precios, 4, async (precio) => {
-        const fila = { precio, cargo_venta_pct: null, financiacion_pct: null, cargo_fijo: null, envio_ml: null, avisos: [] };
+        const fila = { precio, cargo_venta_pct: null, financiacion_pct: null, cargo_fijo: null, envio_ml: null, peso_facturable: null, avisos: [] };
+        // Primero el envío: informa el peso facturable, del que depende el cargo fijo.
+        try {
+          const params = {
+            item_id: b.id, item_price: precio, listing_type_id: b.listing_type_id, mode: 'me2',
+            condition: b.condition || 'new', logistic_type: logistic, verbose: true,
+          };
+          if (b.shipping?.dimensions) params.dimensions = b.shipping.dimensions;
+          const r = await axios.get(`${API}/users/${tokens.user_id}/shipping_options/free`, { ...auth, params });
+          const cob = r.data?.coverage?.all_country || {};
+          fila.peso_facturable = cob.billable_weight ?? null;
+          // En Flex el envío lo paga el vendedor a su mensajería: ML no lo cobra.
+          if (logistic !== 'self_service') fila.envio_ml = cob.list_cost ?? null;
+        } catch (e) {
+          fila.avisos.push('envío: ' + (e.response?.data?.message || e.message));
+        }
         try {
           const r = await axios.get(`${API}/sites/MLA/listing_prices`, {
             ...auth,
-            params: { price: precio, category_id: b.category_id, listing_type_id: b.listing_type_id, logistic_type: logistic, shipping_mode: 'me2' },
+            params: {
+              price: precio, category_id: b.category_id, listing_type_id: b.listing_type_id, logistic_type: logistic, shipping_mode: 'me2',
+              ...(fila.peso_facturable > 0 ? { billable_weight: fila.peso_facturable } : {}),
+            },
           });
           const d = Array.isArray(r.data) ? r.data[0] : r.data;
           const det = d?.sale_fee_details || {};
@@ -327,20 +351,6 @@ module.exports = (app) => {
           fila.cargo_fijo = det.fixed_fee ?? 0;
         } catch (e) {
           fila.avisos.push('comisión: ' + (e.response?.data?.message || e.message));
-        }
-        // En Flex el envío lo paga el vendedor a su mensajería: ML no lo cobra.
-        if (logistic !== 'self_service') {
-          try {
-            const params = {
-              item_id: b.id, item_price: precio, listing_type_id: b.listing_type_id, mode: 'me2',
-              condition: b.condition || 'new', logistic_type: logistic, verbose: true,
-            };
-            if (b.shipping?.dimensions) params.dimensions = b.shipping.dimensions;
-            const r = await axios.get(`${API}/users/${tokens.user_id}/shipping_options/free`, { ...auth, params });
-            fila.envio_ml = r.data?.coverage?.all_country?.list_cost ?? null;
-          } catch (e) {
-            fila.avisos.push('envío: ' + (e.response?.data?.message || e.message));
-          }
         }
         return fila;
       });

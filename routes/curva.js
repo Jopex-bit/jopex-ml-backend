@@ -56,12 +56,18 @@ module.exports = (app) => {
       }
 
       const conEnvio = req.query.envio === '1';
+      // Opcionales: ?peso=1500 (gramos; el cargo fijo depende del peso), ?logistica=drop_off
+      // y ?precios=6499,20000 para medir solo esos precios.
+      const peso = Number(req.query.peso) || 0;
+      const extra = peso > 0 ? { billable_weight: peso, shipping_mode: 'me2', logistic_type: req.query.logistica || 'drop_off' } : {};
+      const pedidos = String(req.query.precios || '').split(',').map(Number).filter((n) => n > 0).slice(0, 24);
+      const aMedir = pedidos.length ? pedidos : PRECIOS;
 
-      const puntos = await enTandas(PRECIOS, 4, async (precio) => {
+      const puntos = await enTandas(aMedir, 4, async (precio) => {
         const fila = { precio };
         try {
           const r = await axios.get(`${API}/sites/MLA/listing_prices`, {
-            ...auth, params: { price: precio, category_id: categoria, listing_type_id: tipo }
+            ...auth, params: { price: precio, category_id: categoria, listing_type_id: tipo, ...extra }
           });
           const d = Array.isArray(r.data) ? r.data[0] : r.data;
           const det = d?.sale_fee_details || {};
@@ -132,6 +138,7 @@ module.exports = (app) => {
         item: itemRef,
         categoria,
         listing_type_id: tipo,
+        peso_gramos: peso || null,
         medido_en: new Date().toISOString(),
         quiebres,
         puntos
