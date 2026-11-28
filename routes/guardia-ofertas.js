@@ -97,8 +97,20 @@ module.exports = (app, enviarTelegram) => {
   // Lo que te queda por unidad vendiendo esa publicación a ese precio.
   async function margenA(c, b, precio, costo, finPct, iibbPct) {
     const lt = b.shipping?.logistic_type || 'drop_off';
+    // El envío informa también el peso facturable, del que depende el cargo fijo (debajo de $33.000).
+    const pEnvio = { item_id: b.id, item_price: precio, listing_type_id: b.listing_type_id, mode: 'me2', condition: b.condition || 'new', logistic_type: lt, verbose: true };
+    if (b.shipping?.dimensions) pEnvio.dimensions = b.shipping.dimensions;
+    const s = await axios.get(`${c.API}/users/${c.uid}/shipping_options/free`, { ...c.auth, params: pEnvio });
+    const cob = s.data?.coverage?.all_country || {};
+    const peso = Number(cob.billable_weight) || 0;
+    // Sin peso, ML responde el cargo fijo más bajo y una oferta a pérdida podría pasar por buena.
+    if (!peso && precio < UMBRAL_ENVIO_GRATIS && lt !== 'self_service') throw new Error('ML no informó el peso: no se puede calcular el cargo fijo');
     const r = await axios.get(`${c.API}/sites/MLA/listing_prices`, {
-      ...c.auth, params: { price: precio, category_id: b.category_id, listing_type_id: b.listing_type_id, logistic_type: lt, shipping_mode: 'me2' },
+      ...c.auth,
+      params: {
+        price: precio, category_id: b.category_id, listing_type_id: b.listing_type_id, logistic_type: lt, shipping_mode: 'me2',
+        ...(peso ? { billable_weight: peso } : {}),
+      },
     });
     const d = Array.isArray(r.data) ? r.data[0] : r.data;
     const det = d?.sale_fee_details || {};
@@ -106,18 +118,13 @@ module.exports = (app, enviarTelegram) => {
     const fijo = Number(det.fixed_fee ?? 0);
     let envio = 0;
     if (lt === 'self_service') envio = precio >= UMBRAL_ENVIO_GRATIS ? FLEX_COSTO - FLEX_ZONA_ML * 0.1 : FLEX_COSTO - FLEX_ZONA_ML;
-    else if (precio >= UMBRAL_ENVIO_GRATIS) {
-      const params = { item_id: b.id, item_price: precio, listing_type_id: b.listing_type_id, mode: 'me2', condition: b.condition || 'new', logistic_type: lt, verbose: true };
-      if (b.shipping?.dimensions) params.dimensions = b.shipping.dimensions;
-      const s = await axios.get(`${c.API}/users/${c.uid}/shipping_options/free`, { ...c.auth, params });
-      envio = Number(s.data?.coverage?.all_country?.list_cost ?? 0);
-    }
+    else if (precio >= UMBRAL_ENVIO_GRATIS) envio = Number(cob.list_cost ?? 0);
     const partes = {
       cargo: precio * cargoPct / 100, fijo, cuotas: precio * (Number(finPct) || 0) / 100, envio,
       iibb: precio * (Number(iibbPct) || 0) / 100,
     };
     const margen = precio - partes.cargo - partes.fijo - partes.cuotas - partes.envio - partes.iibb - costo;
-    return { precio, costo, cargoPct, ...partes, margen: Math.round(margen * 100) / 100, margenPct: Math.round((margen / precio) * 10000) / 100 };
+    return { precio, costo, cargoPct, peso_g: peso || null, ...partes, margen: Math.round(margen * 100) / 100, margenPct: Math.round((margen / precio) * 10000) / 100 };
   }
 
   async function quitar(c, item, o) {
