@@ -8,8 +8,125 @@ const axios = require('axios');
 // Mercado Libre las preguntas sin responder, los reclamos abiertos y las devoluciones,
 // para decidir qué se puede mostrar en el panel. Reporta el estado de cada prueba.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// GET /api/atencion/preguntas?familia=COLLAR%20TAG%20GATOS
+//
+// Solo consulta (no responde ni modifica nada, y no guarda nada): preguntas y
+// respuestas de las publicaciones de una familia, para armar la base del bot.
+// No devuelve datos del comprador (ni ID ni apodo) y tapa los que detecta en
+// los textos. Los nombres se detectan por el contexto y puede escaparse alguno:
+// hay que revisar los textos antes de usarlos.
+// Si falta algo, completas = false y el motivo está en avisos.
+// ---------------------------------------------------------------------------
+const POR_PAGINA = 50;
+const MAX_PAGINAS = 40; // por publicación
+const ESTADOS_CON_TEXTO = ['ANSWERED', 'UNANSWERED', 'CLOSED_UNANSWERED'];
+
+// Palabras que pueden venir después de un saludo y no son nombres.
+const NO_NOMBRES = new Set(('hola holis buenas buenos buen buena muy dia dias tardes noches como que tal si no ok dale claro ' +
+  'gracias muchas mil por a al de del el la los las lo un una te tu su es son esta este estan estamos tenes tenemos tiene ' +
+  'para con sin en y o pero queria quisiera consulta disculpa disculpe perdon todo todos bien podes puede puedo se nos ' +
+  'somos le les me mi yo vos ustedes hay hoy ahora cuando donde cual cuanto cuantos cada solo tambien ademas saludos ' +
+  'aprovecha lleva llevate compra cualquier estimado estimada querido querida nuevamente gato gata perro perra michi ' +
+  'collar rastreador jopex mercado libre google apple android iphone ios bluetooth gps').split(' '));
+const normal = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const esNombre = (palabra, sigue) => !NO_NOMBRES.has(normal(palabra)) && (/^\p{Lu}/u.test(palabra) || /^\s*[!,.]/.test(sigue));
+
+function sinDatosPersonales(texto, esRespuesta) {
+  let t = String(texto || '')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[correo]')
+    .replace(/(?:https?:\/\/|www\.)\S+/gi, '[link]')
+    .replace(/(^|[^\w])@[\w.]{3,}/g, '$1[usuario]')
+    .replace(/\+?\d[\d\s().-]{6,}\d/g, (m) => (m.replace(/\D/g, '').length >= 8 ? '[número]' : m))
+    .replace(/((?:me llamo|mi nombre es)\s+)\p{L}+/giu, '$1[nombre]')
+    .replace(/(\b[Ss]oy\s+)(\p{Lu}\p{L}+)/gu, (m, antes, p) => (NO_NOMBRES.has(normal(p)) ? m : antes + '[nombre]'))
+    .replace(/((?:gracias|saludos|atte)[\s,.!]+)(\p{L}{2,})([\s.!]*)$/iu,
+      (m, antes, p, fin) => (/^\p{Lu}/u.test(p) && !NO_NOMBRES.has(normal(p)) ? antes + '[nombre]' + fin : m));
+  if (esRespuesta) {
+    t = t
+      .replace(/((?:hola+|holis|buen[oa]s?(?:\s+(?:d[ií]as?|tardes|noches))?|gracias|claro)[\s,]+(?:(?:querid|estimad)[oa]\s+)?)(\p{L}{2,})/giu,
+        (m, antes, p, pos, todo) => (esNombre(p, todo.slice(pos + m.length)) ? antes + '[nombre]' : m))
+      .replace(/^(\s*)(\p{L}{2,})([\s,]+buen[oa]s?\s+(?:d[ií]as?|tardes|noches))/iu,
+        (m, ini, p, resto) => (NO_NOMBRES.has(normal(p)) ? m : ini + '[nombre]' + resto));
+  }
+  return t;
+}
+
 module.exports = (app) => {
   const router = express.Router();
+
+  // Reintenta solo si ML pide esperar (429) o falla su servidor (5xx).
+  async function leerPagina(params, headers) {
+    for (let intento = 0; ; intento++) {
+      try {
+        return (await axios.get(app.locals.ML_API + '/questions/search', { headers, params, timeout: 20000 })).data || {};
+      } catch (e) {
+        const st = e.response?.status;
+        if (intento >= 2 || !(st === 429 || st >= 500)) throw e;
+        await new Promise((r) => setTimeout(r, 1000 * (intento + 1)));
+      }
+    }
+  }
+
+  router.get('/preguntas', async (req, res) => {
+    const familia = String(req.query.familia || '').trim();
+    if (!familia) return res.status(400).json({ error: 'Falta ?familia=' });
+    try {
+      const g = await app.locals.store.readKey('jopex_estado_panel');
+      let costos = g?.datos?.jopex_costos_productos || [];
+      if (typeof costos === 'string') costos = JSON.parse(costos);
+      const skuDe = new Map(costos
+        .filter((c) => c.mlItemId && (c.familia || '').trim() === familia)
+        .map((c) => [c.mlItemId, (c.sku || '').trim()]));
+      if (!skuDe.size) return res.status(404).json({ error: 'No hay publicaciones en Costos con la familia "' + familia + '".' });
+
+      const headers = { Authorization: 'Bearer ' + (await app.locals.getAccessTokenValido()) };
+      const vistas = new Set();
+      const preguntas = [];
+      const publicaciones = [];
+      const avisos = [];
+      const estados = {};
+
+      for (const [item, sku] of skuDe) {
+        let total = null;
+        let leidas = 0;
+        try {
+          for (let pag = 0; pag < MAX_PAGINAS; pag++) {
+            const d = await leerPagina({ item, api_version: 4, limit: POR_PAGINA, offset: leidas }, headers);
+            if (!Array.isArray(d.questions) || typeof d.total !== 'number') throw new Error('Respuesta inesperada de Mercado Libre.');
+            total = d.total;
+            for (const q of d.questions) {
+              if (vistas.has(q.id)) continue;
+              vistas.add(q.id);
+              estados[q.status] = (estados[q.status] || 0) + 1;
+              if (!ESTADOS_CON_TEXTO.includes(q.status)) continue; // borradas, moderadas, etc.: solo se cuentan
+              const r = q.answer && (!q.answer.status || q.answer.status === 'ACTIVE') ? q.answer : null;
+              preguntas.push({
+                item, sku, fecha: q.date_created, estado: q.status,
+                pregunta: sinDatosPersonales(q.text, false),
+                respuesta: r ? sinDatosPersonales(r.text, true) : null,
+                fecha_respuesta: r ? r.date_created : null,
+              });
+            }
+            leidas += d.questions.length;
+            if (!d.questions.length || leidas >= total) break;
+          }
+          if (leidas < total) avisos.push(item + ': se leyeron ' + leidas + ' de ' + total + ' preguntas.');
+        } catch (e) {
+          avisos.push(item + ': ' + (e.response ? 'error ' + e.response.status + ' de Mercado Libre' : e.message));
+        }
+        publicaciones.push({ item, sku, total, leidas });
+      }
+
+      preguntas.sort((a, b) => Date.parse(b.fecha) - Date.parse(a.fecha));
+      res.set('Cache-Control', 'no-store');
+      res.json({ familia, generado_en: new Date().toISOString(), completas: !avisos.length, avisos, estados, publicaciones, total: preguntas.length, preguntas });
+    } catch (e) {
+      console.error('[atencion/preguntas]', e.response?.status || e.message);
+      res.status(500).json({ error: 'No se pudieron leer las preguntas.' });
+    }
+  });
 
   router.get('/diagnostico', async (req, res) => {
     const token = await app.locals.getAccessTokenValido();
@@ -55,3 +172,5 @@ module.exports = (app) => {
 
   return router;
 };
+
+module.exports.sinDatosPersonales = sinDatosPersonales; // para las pruebas
