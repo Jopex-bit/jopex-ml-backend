@@ -1469,9 +1469,8 @@ function fechaHoraCorta(iso) {
 // FULL), pero cada una vende por separado. Por eso, por SKU: el stock se toma UNA vez (el mayor
 // informado) y las ventas se SUMAN. Los datos propios del SKU (envíos, lotes, conteo, tiempos) viven en
 // la publicación "principal": la que ya los tiene cargados, o la primera.
-// Familias en las que las ventas por Mercado Envíos también salen del depósito Flex, y desde qué día
-// se descuentan de ahí. La misma tabla está en routes/familia-stock.js: si cambia, cambiar las dos.
-const ENVIO_PROPIO_DESDE = { 'COLLAR TAG GATOS': '2026-11-30' };
+// De qué depósito sale cada venta lo define el código de ML (logistic_type del envío):
+// self_service -> Flex · fulfillment -> FULL · el resto (Mercado Envíos tradicional) -> Rodríguez Peña.
 // fullIds: tarjetas cuya publicación sale por FULL. Un SKU puede tener además publicaciones de despacho
 // propio (ej. la de catálogo): su stock es el de Flex y no cuenta como FULL.
 function consolidarStock(ms, sku, fullIds) {
@@ -4320,11 +4319,7 @@ function calcularUbicacionesStock(p) {
   const flexBase = Number(p.flexConteo) || 0;
   const flexActivo = !!(flexCorte || flexDesdeMov);
   const flexDesde = flexCorte || flexDesdeMov;
-  // Ventas por Mercado Envíos que también salen del depósito Flex (solo en las familias de ENVIO_PROPIO_DESDE).
-  const propiasDesde = flexActivo && p.familia ? ENVIO_PROPIO_DESDE[p.familia] || '' : '';
-  const propiasDeFlex = propiasDesde ? (p.ventasDiariasPropias || []).filter(d => d.fecha >= propiasDesde) : [];
-  const propiasDeFlexTotal = propiasDeFlex.reduce((t, d) => t + (Number(d.unidades) || 0), 0);
-  const ventasFlexDesde = !flexActivo ? 0 : (p.ventasDiariasFlex || []).concat(propiasDeFlex).filter(d => d.fecha > flexCorte).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const ventasFlexDesde = !flexActivo ? 0 : (p.ventasDiariasFlex || []).filter(d => d.fecha > flexCorte).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   // Un envío a Flex "en camino" ya salió de tu depósito pero todavía no está en el depósito del courier.
   const enCaminoAFlex = movs.filter(m => m.tipo !== 'devolucion' && m.estado === 'enCamino').reduce((t, m) => t + (Number(m.unidades) || 0), 0);
   const movFlexNeto = movs.filter(m => m.fecha > flexCorte && m.estado !== 'enCamino').reduce((t, m) => t + signo(m), 0);
@@ -4332,7 +4327,11 @@ function calcularUbicacionesStock(p) {
   const flexDescuadre = flexActivo && flexBase + movFlexNeto - ventasFlexDesde < 0 ? flexBase + movFlexNeto - ventasFlexDesde : 0;
   // Lo enviado a Flex después del conteo propio ya no está en tu depósito.
   const salidasAFlexDesdeConteo = movs.filter(m => !fechaBase || new Date(m.fecha + 'T00:00:00') > fechaBase).reduce((t, m) => t + signo(m), 0);
-  const depositoCuenta = (Number(p.stockFisicoBase) || 0) + llegadasDespuesDelConteo - salidasAFlexDesdeConteo - salidasAFullDesdeConteo;
+  // Las ventas por Mercado Envíos tradicional salen de Rodríguez Peña: se descuentan las posteriores al
+  // conteo (las anteriores ya están dentro de lo contado). Sin conteo con fecha no hay de dónde partir.
+  const hayConteoRP = p.stockFisicoBase !== '' && p.stockFisicoBase != null && !!p.fechaConteoBase;
+  const ventasMEDesdeConteo = !hayConteoRP ? 0 : (p.ventasDiariasPropias || []).filter(d => d.fecha > p.fechaConteoBase).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const depositoCuenta = (Number(p.stockFisicoBase) || 0) + llegadasDespuesDelConteo - salidasAFlexDesdeConteo - salidasAFullDesdeConteo - ventasMEDesdeConteo;
   const enDepositoPropio = Math.max(0, depositoCuenta);
   // Si salió más de lo que el panel tiene en Rodríguez Peña, se avisa (conteo viejo o envío mal cargado).
   const depositoFaltante = Math.min(0, depositoCuenta);
@@ -4340,7 +4339,7 @@ function calcularUbicacionesStock(p) {
   const hace30 = new Date(hoy.getTime() - 30 * 86400000).toISOString().slice(0, 10);
   const inicioFlex = flexDesde && flexDesde > hace30 ? flexDesde : hace30;
   const diasFlexObs = Math.max(7, Math.round((hoy - new Date(inicioFlex + 'T00:00:00')) / 86400000));
-  const vendidasFlexRecientes = (p.ventasDiariasFlex || []).concat(propiasDeFlex).filter(d => d.fecha >= inicioFlex).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const vendidasFlexRecientes = (p.ventasDiariasFlex || []).filter(d => d.fecha >= inicioFlex).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   const ritmoFlex = flexActivo ? vendidasFlexRecientes / diasFlexObs : 0;
   const flexDiasCob = Number(p.flexDiasCobertura) || 15;
   const flexObjetivo = Math.ceil(ritmoFlex * flexDiasCob);
@@ -4354,8 +4353,7 @@ function calcularUbicacionesStock(p) {
   const vendidasFlexReales = flexActivo ? (p.ventasDiariasFlex || []).filter(d => d.fecha >= flexDesde).reduce((t, d) => t + (Number(d.unidades) || 0), 0) : 0;
   const vendidasPropias = (Number(p.vendidasPropias) || 0) + Math.max(0, vendidasFlexTotal - vendidasFlexReales);
   // Depósito = lo recibido, menos lo que mandaste a FULL, menos lo que despachaste vos.
-  // Las que salieron del depósito Flex ya se descontaron al mandarlas a Flex: no se restan otra vez acá.
-  const depositoSugerido = Math.max(0, recibidasTotal - despachadoAFullTotal - (vendidasPropias - propiasDeFlexTotal) - movs.reduce((t, m) => t + signo(m), 0));
+  const depositoSugerido = Math.max(0, recibidasTotal - despachadoAFullTotal - vendidasPropias - movs.reduce((t, m) => t + signo(m), 0));
   // Control de coherencia: no podés vender por FULL más de lo que mandaste a FULL.
   const faltaDespachoFull = Math.max(0, vendidasFull - despachadoAFullTotal);
   const comprometida = Number(p.demandaComprometida) || 0;
@@ -4373,6 +4371,7 @@ function calcularUbicacionesStock(p) {
     llegadasDespuesDelConteo,
     salidasAFlexDesdeConteo,
     salidasAFullDesdeConteo,
+    ventasMEDesdeConteo,
     depositoFaltante,
     flexActivo,
     flexStock,
@@ -4748,12 +4747,13 @@ function UbicacionesStock({ seleccionado, famSel, setCampo }) {
           terminos: [
             { valor: u.llegadasDespuesDelConteo, etiqueta: 'que llegaron después' },
             { valor: -u.salidasAFlexDesdeConteo, etiqueta: 'que salieron a Flex' },
-            { valor: -(u.salidasAFullDesdeConteo || 0), etiqueta: 'que salieron a FULL' }
+            { valor: -(u.salidasAFullDesdeConteo || 0), etiqueta: 'que salieron a FULL' },
+            { valor: -(u.ventasMEDesdeConteo || 0), etiqueta: 'vendidas por Mercado Envíos' }
           ],
           total: u.enDepositoPropio
         }),
         u.depositoFaltante < 0 && h('div', { className: 'ubic-sub', style: { color: 'var(--red-glow)' } },
-          'Ojo: salieron ' + (-u.depositoFaltante) + ' u más de las que el panel tiene en Rodríguez Peña. Revisá el último conteo o las reposiciones cargadas.'),
+          'Ojo: salieron ' + (-u.depositoFaltante) + ' u más de las que el panel tiene en Rodríguez Peña. Revisá el último conteo, las reposiciones y las ventas por Mercado Envíos.'),
         u.recibidasTotal > 0 && h('div', { className: 'ubic-sub' },
           'Según tus lotes deberían quedar ', h('b', null, u.depositoSugerido + ' u'), '. ',
           h('button', { type: 'button', className: 'link-btn', onClick: () => setCampo(seleccionado.id, 'stockFisicoBase', u.depositoSugerido) }, 'Usar este número')),
@@ -4839,8 +4839,7 @@ function StockFamiliaML({ famSel, flexLocal }) {
     h('div', { className: 'table-section-header' }, h('h2', null, 'Stock publicado en Mercado Libre'),
       h('span', { className: 'muted' }, 'Flex en el panel: ' + flexLocal + ' u')),
     h('div', { className: 'sub-empty', style: { margin: '0 16px 8px' } },
-      'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca.' +
-      (ENVIO_PROPIO_DESDE[nombre] ? ' Las ventas por Mercado Envíos también se descuentan de Flex desde el ' + ENVIO_PROPIO_DESDE[nombre].split('-').reverse().join('/') + '.' : '')),
+      'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca. Solo descuentan las ventas con código Flex: las de Mercado Envíos salen de Rodríguez Peña.'),
     h('div', { className: 'repo-form' },
       h('label', { className: 'fam-check' }, h('input', { type: 'checkbox', checked: !!cfg.activo, onChange: ev => setCfg('activo', ev.target.checked) }), ' Actualizar automático después de cada venta'),
       h('label', null, 'Margen de seguridad (u)', h('input', { type: 'number', min: 0, value: cfg.margen || 0, onChange: ev => setCfg('margen', Math.max(0, Number(ev.target.value) || 0)) })),
@@ -4852,7 +4851,7 @@ function StockFamiliaML({ famSel, flexLocal }) {
     mostrar && h('div', { className: 'sub-empty', style: { margin: '0 16px 8px' } },
       (mostrar.aplicado ? 'Última actualización ' + fechaHoraCorta(mostrar.generado_en) + ' (' + mostrar.motivo + '). ' : 'Vista previa. ') +
       'Flex: ' + (mostrar.flex.fecha_conteo ? 'conteo ' + mostrar.flex.conteo + ' u del ' + mostrar.flex.fecha_conteo + ', ' : '') +
-      (mostrar.flex.envios_y_devoluciones >= 0 ? '+' : '') + mostrar.flex.envios_y_devoluciones + ' u envíos/devoluciones, −' + mostrar.flex.ventas_flex + ' u vendidas' + (mostrar.flex.ventas_envio_propio ? ' (' + mostrar.flex.ventas_envio_propio + ' por Mercado Envíos)' : '') + ' = ' + mostrar.flex.real + ' u' +
+      (mostrar.flex.envios_y_devoluciones >= 0 ? '+' : '') + mostrar.flex.envios_y_devoluciones + ' u envíos/devoluciones, −' + mostrar.flex.ventas_flex + ' u vendidas = ' + mostrar.flex.real + ' u' +
       (mostrar.flex.margen ? ' − margen ' + mostrar.flex.margen : '') + ' → se publican ' + mostrar.flex.publicado + ' u.'),
     mostrar && h('div', { className: 'table-scroll' }, h('table', null,
       h('thead', null, h('tr', null, ['SKU', 'Publicación', 'Logística', 'En ML', 'Queda', ''].map(c => h('th', { key: c }, c)))),

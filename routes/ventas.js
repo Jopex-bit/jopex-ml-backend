@@ -149,7 +149,7 @@ module.exports = (app) => {
               unidades_propias: 0,   // vendidas y despachadas por vos (retiro / correo)
               unidades_flex: 0,      // despachadas por Flex (self_service: sale del depósito del courier)
               dias_flex: {},
-              dias_propias: {},      // envío propio por día (en algunas familias sale del depósito Flex)
+              dias_propias: {},      // Mercado Envíos tradicional por día (sale de Rodríguez Peña)
               unidades_sin_dato: 0,
             };
           }

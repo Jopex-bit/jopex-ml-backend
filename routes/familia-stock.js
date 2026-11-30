@@ -12,11 +12,14 @@ const axios = require('axios');
 //   - Se actualiza automático después de cada venta.
 //
 // Cálculo (la misma regla que el panel, módulo Stock > tarjeta Flex):
-//   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas que salen de ese depósito
+//   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas Flex
 //          (ventas en collares: pack x2 = 2, pack x3 = 3) − margen
 //   Publicado por SKU = piso(Flex / unidades del pack)
-// Ventas que salen de ese depósito: las de Flex y, en las familias de ENVIO_PROPIO_DESDE,
-// también las de Mercado Envíos (todo lo que no es FULL) desde la fecha indicada.
+// De qué depósito sale cada venta lo define el código de ML (logistic_type del envío), el mismo
+// que usa el bot (regla del usuario, 30/11/2026):
+//   self_service -> Flex · fulfillment -> FULL · el resto (drop_off, xd_drop_off,
+//   cross_docking: Mercado Envíos tradicional) -> Rodríguez Peña (se descuenta en el panel).
+// Por eso acá solo se descuentan las self_service.
 // El stock de FULL no se toca nunca. Si una publicación tiene FULL y además depósito
 // propio (convivencia FULL + Flex), se actualiza SOLO el depósito propio, por producto
 // de ML: /user-products/{id}/stock/type/selling_address.
@@ -37,10 +40,6 @@ const diaAR = v => fmtDia.format(new Date(v));
 const CLAVE_ENVIOS = 'jopex_familia_stock_envios';
 const CLAVE_ULTIMO = 'jopex_familia_stock_ultimo';
 const ESPERA_MS = 15000; // junta las notificaciones repetidas de una misma venta
-// Familias en las que las ventas por Mercado Envíos también salen del depósito Flex, y desde qué
-// día se descuentan (decisión del usuario, 30/11/2026: parte de 36 u). Antes de esa fecha no se
-// descuentan. La misma tabla está en panel.html: si cambia, cambiar las dos.
-const ENVIO_PROPIO_DESDE = { 'COLLAR TAG GATOS': '2026-11-30' };
 // Depósito propio de las publicaciones con FULL + Flex: en false solo se escribe pidiendo una
 // publicación puntual (item=); en true entra en la actualización automática.
 const FLEX_EN_FULL_AUTO = true; // probado el 30/11/2026 en GENERICO: depósito propio 36, FULL siguió en 55
@@ -116,9 +115,8 @@ module.exports = (app) => {
     try { await app.locals.enviarTelegram(texto); } catch (e) { console.error('[familia-stock] Telegram:', e.message); }
   }
 
-  // Ventas pagadas de la familia que salen del depósito Flex desde una fecha, en unidades físicas.
-  // propiasDesde: día desde el que también cuentan las de Mercado Envíos (null = solo Flex).
-  async function ventasFlex(c, miembros, desde, inclusivo, propiasDesde) {
+  // Ventas Flex (pagadas, código self_service) de la familia desde una fecha, en unidades físicas.
+  async function ventasFlex(c, miembros, desde, inclusivo) {
     const fac = {};
     miembros.forEach(m => { fac[m.id] = m.factor; });
     const ordenes = [];
@@ -135,7 +133,6 @@ module.exports = (app) => {
     }
     let cache = (await store.readKey(CLAVE_ENVIOS)) || {};
     let unidades = 0;
-    let propias = 0;
     const detalle = [];
     for (const o of ordenes) {
       if (o.status !== 'paid') continue;
@@ -150,18 +147,15 @@ module.exports = (app) => {
         const s = (await axios.get(`${c.API}/shipments/${sid}`, c.auth)).data || {};
         cache[sid] = s.logistic_type || 'sin_dato';
       }
-      const via = cache[sid];
-      if (via === 'fulfillment' || via === 'sin_dato') continue;
-      if (via !== 'self_service' && !(propiasDesde && dia >= propiasDesde)) continue;
+      if (cache[sid] !== 'self_service') continue;
       its.forEach(it => {
         const u = num(it.quantity) * fac[it.item.id];
         unidades += u;
-        if (via !== 'self_service') propias += u;
-        detalle.push({ dia, orden: o.id, item: it.item.id, via, cant: num(it.quantity), unidades: u });
+        detalle.push({ dia, orden: o.id, item: it.item.id, cant: num(it.quantity), unidades: u });
       });
     }
     await store.saveKey(CLAVE_ENVIOS, cache).catch(() => {});
-    return { unidades, propias, detalle };
+    return { unidades, detalle };
   }
 
   async function calcular(nombre, { aplicar = false, soloItem = null, forzar = false, motivo = 'manual' } = {}) {
@@ -179,7 +173,7 @@ module.exports = (app) => {
     const movNeto = movs.filter(m => m.fecha > corte && m.estado !== 'enCamino').reduce((t, m) => t + signo(m), 0);
 
     const c = await ctx();
-    const v = await ventasFlex(c, miembros, corte || desdeMov, !corte, ENVIO_PROPIO_DESDE[nombre] || null);
+    const v = await ventasFlex(c, miembros, corte || desdeMov, !corte);
     const margen = Math.max(0, num(cfg.margen));
     const flexReal = Math.max(0, base + movNeto - v.unidades);
     const pool = Math.max(0, flexReal - margen);
@@ -259,7 +253,7 @@ module.exports = (app) => {
 
     const reporte = {
       familia: nombre, generado_en: new Date().toISOString(), motivo, aplicado: !!aplicar, solo_item: soloItem,
-      flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, ventas_envio_propio: v.propias, envio_propio_desde: ENVIO_PROPIO_DESDE[nombre] || null, real: flexReal, margen, publicado: pool },
+      flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, real: flexReal, margen, publicado: pool },
       ventas_flex_detalle: v.detalle,
       publicaciones,
     };
