@@ -29,9 +29,10 @@ const NO_NOMBRES = new Set(('hola holis buenas buenos buen buena muy dia dias ta
   'para con sin en y o pero queria quisiera consulta disculpa disculpe perdon todo todos bien podes puede puedo se nos ' +
   'somos le les me mi yo vos ustedes hay hoy ahora cuando donde cual cuanto cuantos cada solo tambien ademas saludos ' +
   'aprovecha lleva llevate compra cualquier estimado estimada querido querida nuevamente gato gata perro perra michi ' +
+  'exacto perfecto genial excelente correcto obvio listo barbaro bienvenido bienvenida atencion importante ' +
   'collar rastreador jopex mercado libre google apple android iphone ios bluetooth gps').split(' '));
 const normal = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-const esNombre = (palabra, sigue) => !NO_NOMBRES.has(normal(palabra)) && (/^\p{Lu}/u.test(palabra) || /^\s*[!,.]/.test(sigue));
+const esNombre = (palabra, sigue) => !NO_NOMBRES.has(normal(palabra)) && (/^\p{Lu}/u.test(palabra) || /^\s*[!,.]/.test(sigue) || /^\s+c[oó]mo/i.test(sigue));
 
 function sinDatosPersonales(texto, esRespuesta) {
   let t = String(texto || '')
@@ -45,10 +46,13 @@ function sinDatosPersonales(texto, esRespuesta) {
       (m, antes, p, fin) => (/^\p{Lu}/u.test(p) && !NO_NOMBRES.has(normal(p)) ? antes + '[nombre]' + fin : m));
   if (esRespuesta) {
     t = t
-      .replace(/((?:hola+|holis|buen[oa]s?(?:\s+(?:d[ií]as?|tardes|noches))?|gracias|claro)[\s,]+(?:(?:querid|estimad)[oa]\s+)?)(\p{L}{2,})/giu,
+      .replace(/((?:hola+|holis|buen\s+d[ií]a|buen[oa]s?(?:\s+(?:d[ií]as?|tardes|noches))?|gracias a vos|gracias|claro)[\s,]+(?:(?:querid|estimad)[oa]\s+)?)(\p{L}{2,})/giu,
         (m, antes, p, pos, todo) => (esNombre(p, todo.slice(pos + m.length)) ? antes + '[nombre]' : m))
-      .replace(/^(\s*)(\p{L}{2,})([\s,]+buen[oa]s?\s+(?:d[ií]as?|tardes|noches))/iu,
-        (m, ini, p, resto) => (NO_NOMBRES.has(normal(p)) ? m : ini + '[nombre]' + resto));
+      .replace(/^(\s*)(\p{L}{2,})([\s,]+buen(?:[oa]s?)?\s+(?:d[ií]as?|tardes|noches)|\s*!)/iu,
+        (m, ini, p, resto) => (NO_NOMBRES.has(normal(p)) ? m : ini + '[nombre]' + resto))
+      // "Hola! Nombre, ..."
+      .replace(/(hola+\s*[!.]+\s*)(\p{L}{2,})(?=\s*,)/giu,
+        (m, antes, p) => (/^\p{Lu}/u.test(p) && !NO_NOMBRES.has(normal(p)) ? antes + '[nombre]' : m));
   }
   return t;
 }
@@ -107,6 +111,7 @@ module.exports = (app) => {
                 pregunta: sinDatosPersonales(q.text, false),
                 respuesta: r ? sinDatosPersonales(r.text, true) : null,
                 fecha_respuesta: r ? r.date_created : null,
+                estado_respuesta: q.answer ? q.answer.status || null : null, // si no es ACTIVE, no se muestra el texto
               });
             }
             leidas += d.questions.length;
