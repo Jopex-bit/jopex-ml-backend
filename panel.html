@@ -1469,6 +1469,21 @@ function fechaHoraCorta(iso) {
 // FULL), pero cada una vende por separado. Por eso, por SKU: el stock se toma UNA vez (el mayor
 // informado) y las ventas se SUMAN. Los datos propios del SKU (envíos, lotes, conteo, tiempos) viven en
 // la publicación "principal": la que ya los tiene cargados, o la primera.
+// Historial de ventas para el control (recibido − vendido), por día y por vía, en unidades físicas.
+// Solo sirve si todas las publicaciones de ML del grupo lo tienen; si falta alguna, se usa el cálculo anterior.
+function sumarControl(lista) {
+  const deML = lista.filter(x => x.p.mlItemId);
+  if (!deML.length || deML.some(x => !x.p.ventasControlDesde)) return { ventasControl: [], ventasControlDesde: '' };
+  const dias = {};
+  deML.forEach(({ p, factor }) => (p.ventasControl || []).forEach(d => {
+    const a = dias[d.fecha] || (dias[d.fecha] = { fecha: d.fecha, full: 0, propias: 0, flex: 0, sin_dato: 0 });
+    ['full', 'propias', 'flex', 'sin_dato'].forEach(k => { a[k] += (Number(d[k]) || 0) * factor; });
+  }));
+  return {
+    ventasControl: Object.keys(dias).sort().map(f => dias[f]),
+    ventasControlDesde: deML.map(x => x.p.ventasControlDesde).sort().pop()
+  };
+}
 // De qué depósito sale cada venta lo define el código de ML (logistic_type del envío):
 // self_service -> Flex · fulfillment -> FULL · el resto (Mercado Envíos tradicional) -> Rodríguez Peña.
 // fullIds: tarjetas cuya publicación sale por FULL. Un SKU puede tener además publicaciones de despacho
@@ -1491,6 +1506,7 @@ function consolidarStock(ms, sku, fullIds) {
   ms.forEach(m => (m.ventasDiarias || []).forEach(d => { porDia[d.fecha] = (porDia[d.fecha] || 0) + num(d.unidades); }));
   const porDiaFlex = {};
   ms.forEach(m => (m.ventasDiariasFlex || []).forEach(d => { porDiaFlex[d.fecha] = (porDiaFlex[d.fecha] || 0) + num(d.unidades); }));
+  const control = sumarControl(ms.map(m => ({ p: m, factor: 1 })));
   const porDiaPropias = {};
   ms.forEach(m => (m.ventasDiariasPropias || []).forEach(d => { porDiaPropias[d.fecha] = (porDiaPropias[d.fecha] || 0) + num(d.unidades); }));
   return {
@@ -1503,6 +1519,7 @@ function consolidarStock(ms, sku, fullIds) {
     vendidasFlex: ms.reduce((t, m) => t + num(m.vendidasFlex), 0),
     ventasDiariasFlex: Object.keys(porDiaFlex).sort().map(f => ({ fecha: f, unidades: porDiaFlex[f] })),
     ventasDiariasPropias: Object.keys(porDiaPropias).sort().map(f => ({ fecha: f, unidades: porDiaPropias[f] })),
+    ...control,
     ventasMensuales: Object.values(porMes),
     ventasDiarias: Object.keys(porDia).sort().map(f => ({ fecha: f, unidades: porDia[f] })),
     _miembros: ms.map(m => m.id)
@@ -1545,6 +1562,7 @@ function consolidarFamilia(nombre, gs) {
   const porMes = {};
   const porDia = {};
   const porDiaFlex = {};
+  const control = sumarControl(gs.map(g => ({ p: g.virtual, factor: g.factor })));
   const porDiaPropias = {};
   gs.forEach(g => {
     (g.virtual.ventasDiariasFlex || []).forEach(d => { porDiaFlex[d.fecha] = (porDiaFlex[d.fecha] || 0) + num(d.unidades) * g.factor; });
@@ -1570,6 +1588,7 @@ function consolidarFamilia(nombre, gs) {
     vendidasFlex: gs.reduce((t, g) => t + num(g.virtual.vendidasFlex) * g.factor, 0),
     ventasDiariasFlex: Object.keys(porDiaFlex).sort().map(f => ({ fecha: f, unidades: porDiaFlex[f] })),
     ventasDiariasPropias: Object.keys(porDiaPropias).sort().map(f => ({ fecha: f, unidades: porDiaPropias[f] })),
+    ...control,
     ventasMensuales: Object.values(porMes),
     ventasDiarias: Object.keys(porDia).sort().map(f => ({ fecha: f, unidades: porDia[f] })),
     _miembros: gs.reduce((t, g) => t.concat(g.miembros.map(m => m.id)), [])
@@ -4347,11 +4366,18 @@ function calcularUbicacionesStock(p) {
   const flexAlcanzaDias = ritmoFlex > 0 ? Math.floor(flexStock / ritmoFlex) : null;
   // Ventas por vía de despacho (las trae la sincronización desde Mercado Libre).
   // Las que despachaste vos salieron de TU depósito; las de FULL salieron de FULL.
-  const vendidasFull = Number(p.vendidasFull) || 0;
+  // Con historial, se cuentan desde que llegó el primer lote: lo recibido y lo vendido tienen que cubrir
+  // el mismo período. Los 6 meses del modelo de reposición no alcanzan cuando hay lotes más viejos.
+  const primerLote = (p.envios || []).filter(e => Number(e.cantidad) > 0 && e.fechaLlegadaDeposito && new Date(e.fechaLlegadaDeposito + 'T00:00:00') <= hoy).map(e => e.fechaLlegadaDeposito).sort()[0] || '';
+  const usaControl = !!(p.ventasControlDesde && primerLote);
+  const ventasDelControl = usaControl ? (p.ventasControl || []).filter(d => d.fecha >= primerLote) : [];
+  const sumaVia = (k, desde) => ventasDelControl.filter(d => !desde || d.fecha >= desde).reduce((t, d) => t + (Number(d[k]) || 0), 0);
+  const controlIncompleto = usaControl && p.ventasControlDesde > primerLote;
+  const vendidasFull = usaControl ? sumaVia('full') : Number(p.vendidasFull) || 0;
   // Las ventas por self_service anteriores al arranque de Flex fueron despacho propio desde tu depósito.
-  const vendidasFlexTotal = Number(p.vendidasFlex) || 0;
-  const vendidasFlexReales = flexActivo ? (p.ventasDiariasFlex || []).filter(d => d.fecha >= flexDesde).reduce((t, d) => t + (Number(d.unidades) || 0), 0) : 0;
-  const vendidasPropias = (Number(p.vendidasPropias) || 0) + Math.max(0, vendidasFlexTotal - vendidasFlexReales);
+  const vendidasFlexTotal = usaControl ? sumaVia('flex') : Number(p.vendidasFlex) || 0;
+  const vendidasFlexReales = !flexActivo ? 0 : usaControl ? sumaVia('flex', flexDesde) : (p.ventasDiariasFlex || []).filter(d => d.fecha >= flexDesde).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const vendidasPropias = (usaControl ? sumaVia('propias') : Number(p.vendidasPropias) || 0) + Math.max(0, vendidasFlexTotal - vendidasFlexReales);
   // Depósito = lo recibido, menos lo que mandaste a FULL, menos lo que despachaste vos.
   const depositoSugerido = Math.max(0, recibidasTotal - despachadoAFullTotal - vendidasPropias - movs.reduce((t, m) => t + signo(m), 0));
   // Control de coherencia: no podés vender por FULL más de lo que mandaste a FULL.
@@ -4360,7 +4386,7 @@ function calcularUbicacionesStock(p) {
 
   // ---- Control de consistencia ----
   // Lo que recibiste menos lo que vendiste debería igualar la suma de los lugares.
-  const vendidoTotal = (p.ventasMensuales || []).reduce((s, m) => s + (Number(m.unidades) || 0), 0);
+  const vendidoTotal = usaControl ? ['full', 'propias', 'flex', 'sin_dato'].reduce((t, k) => t + sumaVia(k), 0) : (p.ventasMensuales || []).reduce((s, m) => s + (Number(m.unidades) || 0), 0);
   const deberiaHaber = recibidasTotal - vendidoTotal;
   const hayContado = stockFull + enDepositoPropio + flexStock + enCaminoAFull + enCaminoAFlex;
   const descuadre = hayContado - deberiaHaber;
@@ -4372,6 +4398,9 @@ function calcularUbicacionesStock(p) {
     salidasAFlexDesdeConteo,
     salidasAFullDesdeConteo,
     ventasMEDesdeConteo,
+    controlDesde: usaControl ? primerLote : '',
+    controlHistorialDesde: usaControl ? p.ventasControlDesde : '',
+    controlIncompleto,
     depositoFaltante,
     flexActivo,
     flexStock,
@@ -4792,9 +4821,10 @@ function UbicacionesStock({ seleccionado, famSel, setCampo }) {
       u.flexActivo && h(FilaUbicacionSecundaria, { titulo: 'En camino a Flex', valor: u.enCaminoAFlex })),
     u.recibidasTotal > 0 && h('div', { className: 'sub-empty', style: { marginTop: 10 } },
       h('b', null, 'Control: '), 'recibiste ' + u.recibidasTotal + ' u y vendiste ' + u.vendidoTotal +
-      ' u (' + u.vendidasFull + ' por FULL, ' + u.vendidasPropias + ' por envío propio' + (u.flexActivo ? ', ' + u.vendidasFlex + ' por Flex' : '') + '), así que deberían quedar ' + u.deberiaHaber +
+      ' u' + (u.controlDesde ? ' desde que llegó el primer lote, el ' + u.controlDesde.split('-').reverse().join('/') : '') + ' (' + u.vendidasFull + ' por FULL, ' + u.vendidasPropias + ' por envío propio' + (u.flexActivo ? ', ' + u.vendidasFlex + ' por Flex' : '') + '), así que deberían quedar ' + u.deberiaHaber +
       ' u. Entre los lugares de arriba hay ' + u.hayContado + ' u. ' +
-      (u.descuadre === 0 ? 'Cuadra.' : (u.descuadre > 0 ? 'Sobran ' + u.descuadre + ' u — puede faltar cargar ventas o algún lote está contado de más.' : 'Faltan ' + Math.abs(u.descuadre) + ' u — puede faltar cargar un lote, o hubo roturas, muestras o pérdidas.'))));
+      (u.descuadre === 0 ? 'Cuadra.' : (u.descuadre > 0 ? 'Sobran ' + u.descuadre + ' u — puede faltar cargar ventas o algún lote está contado de más.' : 'Faltan ' + Math.abs(u.descuadre) + ' u — puede faltar cargar un lote, o hubo roturas, muestras o pérdidas.')) +
+      (u.controlIncompleto ? ' Ojo: las ventas se leen recién desde el ' + u.controlHistorialDesde.split('-').reverse().join('/') + ', después de que llegó el primer lote, así que la diferencia puede no ser real.' : '')));
 }
 
 // ---------- Stock: en tránsito (importación, reposición a FULL/Flex, devoluciones) ----------
@@ -4974,9 +5004,15 @@ async function traerStockML(cfg, productos) {
         if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
         return j;
       };
+      // El control necesita las ventas desde el lote más viejo (hasta 24 meses); el modelo de reposición
+      // sigue usando los últimos 6 (meses_modelo).
+      const ahora = new Date();
+      const masViejo = productos.reduce((a, p) => a.concat((p.envios || []).filter(e => Number(e.cantidad) > 0 && e.fechaLlegadaDeposito).map(e => e.fechaLlegadaDeposito)), []).sort()[0];
+      const mesesLotes = masViejo ? (ahora.getFullYear() - Number(masViejo.slice(0, 4))) * 12 + (ahora.getMonth() + 1) - Number(masViejo.slice(5, 7)) : 6;
+      const mesesControl = Math.min(24, Math.max(6, mesesLotes || 6));
       const [pubs, ventas] = await Promise.all([
         pedir('/api/items'),
-        pedir('/api/ventas?meses=6')
+        pedir('/api/ventas?meses=' + mesesControl + '&meses_modelo=6')
       ]);
       const porItem = {};
       (ventas.items || []).forEach(v => { porItem[v.ml_item_id] = v; });
@@ -4987,7 +5023,8 @@ async function traerStockML(cfg, productos) {
       {
         copia = productos.slice();
         (pubs.items || []).forEach(pub => {
-          const v = porItem[pub.id];
+          // Sin ventas en los 6 meses del modelo se trata como antes (aunque tenga ventas más viejas).
+          const v = porItem[pub.id] && porItem[pub.id].unidades_total > 0 ? porItem[pub.id] : undefined;
           // Meses reales. Regla: si un mes no tuvo ventas dejamos "días" en 0 para
           // que el modelo lo ignore — puede haber sido quiebre de stock, no falta
           // de demanda. Vos lo corregís si ese mes sí tuviste stock.
@@ -5044,6 +5081,14 @@ async function traerStockML(cfg, productos) {
             });
             nuevos++;
           }
+        });
+      }
+      // Historial para el control y para los depósitos: también en las tarjetas de publicaciones pausadas.
+      if (ventas.control_desde && ventas.control_completo !== false) {
+        copia = copia.map(p => !p.mlItemId ? p : {
+          ...p,
+          ventasControl: (porItem[p.mlItemId] && porItem[p.mlItemId].control) || [],
+          ventasControlDesde: ventas.control_desde
         });
       }
       registrarSync('stock');

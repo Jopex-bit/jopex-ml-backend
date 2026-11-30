@@ -9,6 +9,15 @@ const axios = require('axios');
 //
 // Solo cuenta órdenes pagadas (excluye canceladas), porque una venta cancelada
 // no consumió stock.
+//
+// GET /api/ventas?meses=24&meses_modelo=6
+//   Lee 24 meses, pero todo lo que usa el modelo de reposición (mensuales, diarias, totales)
+//   sale de los últimos 6. La ventana completa va en "control" (por día y por vía) y en
+//   diarias_flex / diarias_propias, que descuentan los depósitos desde su fecha de conteo.
+//
+// GET /api/ventas/envios-dudosos?desde=AAAA-MM-DD&items=MLA1,MLA2   (solo lectura)
+//   Ventas que pueden haber movido stock sin quedar bien contadas: no pagadas pero con envío,
+//   o pagadas cuyo envío se canceló o no se entregó. Sin datos del comprador.
 // ---------------------------------------------------------------------------
 
 const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -45,6 +54,7 @@ module.exports = (app) => {
       const uid = tokens.user_id;
 
       const meses = Math.min(Math.max(Number(req.query.meses) || 6, 1), 24);
+      const mesesModelo = Math.min(Math.max(Number(req.query.meses_modelo) || meses, 1), meses);
       // Qué estados cuentan como venta. Por defecto solo 'paid'.
       // El panel de métricas de ML puede contar otros estados, por eso es configurable.
       const estadosOk = String(req.query.estados || 'paid').split(',').map(s => s.trim()).filter(Boolean);
@@ -55,6 +65,11 @@ module.exports = (app) => {
       let anioDesde = hoyAR.anio;
       let mesDesde = hoyAR.mes - meses; // 1..12
       while (mesDesde <= 0) { mesDesde += 12; anioDesde -= 1; }
+      // Primer día que usa el modelo de reposición (igual a "desde" si no se pide meses_modelo).
+      let anioModelo = hoyAR.anio;
+      let mesModelo = hoyAR.mes - mesesModelo;
+      while (mesModelo <= 0) { mesModelo += 12; anioModelo -= 1; }
+      const desdeModelo = anioModelo + '-' + String(mesModelo).padStart(2, '0') + '-01';
       // 03:00 UTC = 00:00 en Argentina
       const desde = new Date(Date.UTC(anioDesde, mesDesde - 1, 1, 3, 0, 0));
 
@@ -128,10 +143,11 @@ module.exports = (app) => {
         });
 
         const pagada = estadosOk.includes(st);
-        if (!pagada) { ignoradasCanceladas++; return; }
-        contadasPagadas++;
         // La fecha de la orden también se interpreta en hora argentina.
         const fAR = fechaAR(new Date(o.date_created));
+        const enModelo = fAR.iso >= desdeModelo;
+        if (!pagada) { if (enModelo) ignoradasCanceladas++; return; }
+        if (enModelo) contadasPagadas++;
         const claveMes = fAR.anio + '-' + String(fAR.mes).padStart(2, '0');
         const claveDia = fAR.iso;
 
@@ -149,26 +165,25 @@ module.exports = (app) => {
               unidades_propias: 0,   // vendidas y despachadas por vos (retiro / correo)
               unidades_flex: 0,      // despachadas por Flex (self_service: sale del depósito del courier)
               dias_flex: {},
+              control: {},           // toda la ventana: por día, { full, propias, flex, sin_dato }
               dias_propias: {},      // Mercado Envíos tradicional por día (sale de Rodríguez Peña)
               unidades_sin_dato: 0,
             };
           }
           const q = Number(it.quantity) || 0;
-          porItem[id].meses[claveMes] = (porItem[id].meses[claveMes] || 0) + q;
-          porItem[id].dias[claveDia] = (porItem[id].dias[claveDia] || 0) + q;
-          porItem[id].unidades_total += q;
           const sid = o.shipping && o.shipping.id;
           const lt = sid ? tipoPorShipment[sid] : null;
-          if (lt === 'fulfillment') porItem[id].unidades_full += q;
-          else if (lt === 'self_service') {
-            porItem[id].unidades_flex += q;
-            porItem[id].dias_flex[claveDia] = (porItem[id].dias_flex[claveDia] || 0) + q;
-          }
-          else if (lt) {
-            porItem[id].unidades_propias += q;
-            porItem[id].dias_propias[claveDia] = (porItem[id].dias_propias[claveDia] || 0) + q;
-          }
-          else porItem[id].unidades_sin_dato += q;
+          const via = lt === 'fulfillment' ? 'full' : lt === 'self_service' ? 'flex' : lt ? 'propias' : 'sin_dato';
+          const x = porItem[id];
+          x.control[claveDia] = x.control[claveDia] || { full: 0, propias: 0, flex: 0, sin_dato: 0 };
+          x.control[claveDia][via] += q;
+          if (via === 'flex') x.dias_flex[claveDia] = (x.dias_flex[claveDia] || 0) + q;
+          if (via === 'propias') x.dias_propias[claveDia] = (x.dias_propias[claveDia] || 0) + q;
+          if (!enModelo) return; // lo que sigue alimenta el modelo de reposición
+          x.meses[claveMes] = (x.meses[claveMes] || 0) + q;
+          x.dias[claveDia] = (x.dias[claveDia] || 0) + q;
+          x.unidades_total += q;
+          x['unidades_' + via] += q;
         });
       });
 
@@ -176,7 +191,7 @@ module.exports = (app) => {
       const claveMesActual = hoyAR.anio + '-' + String(hoyAR.mes).padStart(2, '0');
       const diasTranscurridosMesActual = hoyAR.dia; // hoy es el día N del mes, en Argentina
       const serieMeses = [];
-      const cursor = new Date(Date.UTC(anioDesde, mesDesde - 1, 1, 12, 0, 0));
+      const cursor = new Date(Date.UTC(anioModelo, mesModelo - 1, 1, 12, 0, 0));
       const finSerie = new Date(Date.UTC(hoyAR.anio, hoyAR.mes - 1, 1, 12, 0, 0));
       while (cursor <= finSerie) {
         const clave = cursor.getUTCFullYear() + '-' + String(cursor.getUTCMonth() + 1).padStart(2, '0');
@@ -219,6 +234,7 @@ module.exports = (app) => {
         })),
         diarias: Object.keys(x.dias).sort().map((f) => ({ fecha: f, unidades: x.dias[f] })),
         diarias_flex: Object.keys(x.dias_flex).sort().map((f) => ({ fecha: f, unidades: x.dias_flex[f] })),
+        control: Object.keys(x.control).sort().map((f) => ({ fecha: f, ...x.control[f] })),
         diarias_propias: Object.keys(x.dias_propias).sort().map((f) => ({ fecha: f, unidades: x.dias_propias[f] })),
       }));
 
@@ -233,7 +249,10 @@ module.exports = (app) => {
         envios_sin_dato: enviosFallidos,
         zona_horaria: TZ_AR,
         hoy_en_argentina: hoyAR.iso,
-        desde: fechaAR(desde).iso,
+        desde: desdeModelo,
+        control_desde: fechaAR(desde).iso,
+        // false si ML tiene más órdenes de las que se leen acá: el control quedaría incompleto.
+        control_completo: total == null || todas.length >= total,
         hasta: hoyAR.iso,
         estados_contados: estadosOk,
         ordenes_leidas: todas.length,
@@ -257,6 +276,72 @@ module.exports = (app) => {
         error: 'No se pudieron obtener las ventas.',
         detalle: err.response?.data || err.message,
       });
+    }
+  });
+
+  router.get('/envios-dudosos', async (req, res) => {
+    const desde = String(req.query.desde || '');
+    const items = new Set(String(req.query.items || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean));
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(desde) || !items.size) {
+      return res.status(400).json({ error: 'Faltan "desde" (AAAA-MM-DD) e "items".' });
+    }
+    try {
+      const token = await app.locals.getAccessTokenValido();
+      const uid = app.locals.leerTokens().user_id;
+      const API = app.locals.ML_API;
+      const auth = { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 };
+      const ordenes = [];
+      let offset = 0;
+      let total = 0;
+      do {
+        const r = await axios.get(`${API}/orders/search`, {
+          ...auth,
+          params: { seller: uid, 'order.date_created.from': `${desde}T00:00:00.000-03:00`, sort: 'date_asc', limit: 50, offset },
+        });
+        const pag = r.data.results || [];
+        ordenes.push(...pag.filter((o) => (o.order_items || []).some((it) => it.item && items.has(it.item.id))));
+        total = r.data.paging?.total ?? 0;
+        offset += 50;
+        if (!pag.length) break;
+      } while (offset < total && offset < 3000);
+
+      const dia = (f) => (f ? fechaAR(new Date(f)).iso : null);
+      const filas = [];
+      const resumen = {};
+      let sinEnvio = 0;
+      for (let i = 0; i < ordenes.length; i += 5) {
+        await Promise.all(ordenes.slice(i, i + 5).map(async (o) => {
+          const sid = o.shipping && o.shipping.id;
+          const pagada = o.status === 'paid';
+          let s = null;
+          let error = null;
+          if (sid) {
+            try { s = (await axios.get(`${API}/shipments/${sid}`, auth)).data; } catch (e) { error = e.response?.data?.message || e.message; }
+          } else if (!pagada) sinEnvio++;
+          const h = (s && s.status_history) || {};
+          const raro = s && ['cancelled', 'not_delivered'].includes(s.status);
+          const clave = `${o.status} / envío ${s ? s.status : error ? 'sin leer' : 'no tiene'}`;
+          resumen[clave] = (resumen[clave] || 0) + 1;
+          if ((!pagada && sid) || raro || error) {
+            filas.push({
+              orden: o.id, dia: dia(o.date_created), estado_orden: o.status,
+              detalle_orden: (o.status_detail && (o.status_detail.description || o.status_detail.code)) || o.status_detail || null,
+              reclamos: (o.mediations || []).length,
+              items: o.order_items.filter((it) => it.item && items.has(it.item.id))
+                .map((it) => ({ item: it.item.id, sku: it.item.seller_sku || null, cant: Number(it.quantity) || 0 })),
+              envio: sid || null, via: s ? s.logistic_type : null,
+              estado_envio: s ? s.status : null, subestado: s ? s.substatus : null,
+              despachado: dia(h.date_shipped), entregado: dia(h.date_delivered), no_entregado: dia(h.date_not_delivered),
+              devuelto: dia(h.date_returned), cancelado: dia(h.date_cancelled), error,
+            });
+          }
+        }));
+      }
+      filas.sort((a, b) => (a.dia < b.dia ? -1 : 1));
+      res.json({ desde, ordenes_revisadas: ordenes.length, completo: offset >= total, no_pagadas_sin_envio: sinEnvio, resumen, filas });
+    } catch (err) {
+      console.error(err.response?.data || err.message);
+      res.status(500).json({ error: 'No se pudieron revisar los envíos.', detalle: err.response?.data || err.message });
     }
   });
 
