@@ -43,7 +43,7 @@ const ESPERA_MS = 15000; // junta las notificaciones repetidas de una misma vent
 const ENVIO_PROPIO_DESDE = { 'COLLAR TAG GATOS': '2026-11-30' };
 // Depósito propio de las publicaciones con FULL + Flex: en false solo se escribe pidiendo una
 // publicación puntual (item=); en true entra en la actualización automática.
-const FLEX_EN_FULL_AUTO = false;
+const FLEX_EN_FULL_AUTO = true; // probado el 30/11/2026 en GENERICO: depósito propio 36, FULL siguió en 55
 
 const num = v => (v === '' || v == null || isNaN(v) ? 0 : Number(v));
 const factorDe = c => (Array.isArray(c.componentes) && c.componentes.length === 1 ? Math.max(1, Number(c.componentes[0].cantidad) || 1) : 1);
