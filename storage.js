@@ -97,4 +97,25 @@ async function desmarcar(clave) {
   marcasLocales.delete(clave);
 }
 
-module.exports = { read, save, usarUpstash, readKey, saveKey, marcarUnaVez, desmarcar };
+// ¿La clave ya está marcada? (no la marca)
+async function estaMarcada(clave) {
+  if (usarUpstash) return Number(await redisCmd(['EXISTS', clave])) === 1;
+  const vence = marcasLocales.get(clave);
+  return Boolean(vence && vence > Date.now());
+}
+
+// Suma un entero a un contador y devuelve el total. En Upstash es atómico.
+const contadoresLocales = new Map();
+async function sumar(clave, entero, ttlSeg) {
+  if (usarUpstash) {
+    const total = Number(await redisCmd(['INCRBY', clave, String(entero)]));
+    if (!Number.isFinite(total)) throw new Error('El contador no devolvió un número.');
+    if (ttlSeg) await redisCmd(['EXPIRE', clave, String(ttlSeg)]);
+    return total;
+  }
+  const total = (contadoresLocales.get(clave) || 0) + entero;
+  contadoresLocales.set(clave, total);
+  return total;
+}
+
+module.exports = { read, save, usarUpstash, readKey, saveKey, marcarUnaVez, desmarcar, estaMarcada, sumar };

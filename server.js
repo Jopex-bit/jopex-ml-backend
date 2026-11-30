@@ -214,6 +214,13 @@ const notificaciones = require('./routes/notificaciones')(app);
 app.locals.enviarTelegram = notificaciones.enviarTelegram; // lo usa familia-stock para avisar errores
 app.use('/webhooks', notificaciones.webhook);
 app.use('/api/notificaciones', requireApiKey, notificaciones.api);
+notificaciones.programar(); // búsqueda de ventas Flex sin avisar
+// Bot de preguntas (apagado salvo que BOT_PREGUNTAS diga simulacro o publicar).
+const botPreguntas = require('./routes/bot-preguntas')(app);
+app.locals.botPreguntas = botPreguntas; // lo llama el webhook de ML (tópico questions)
+app.use('/webhooks', botPreguntas.webhook);
+app.use('/api/bot-preguntas', requireApiKey, botPreguntas.api);
+botPreguntas.programar();
 // Guardia de ofertas: saca de ML las ofertas que dejan margen negativo y avisa por Telegram.
 const guardiaOfertas = require('./routes/guardia-ofertas')(app, notificaciones.enviarTelegram);
 app.use('/api/guardia-ofertas', requireApiKey, guardiaOfertas.api);
