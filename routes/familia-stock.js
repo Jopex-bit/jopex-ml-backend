@@ -12,14 +12,19 @@ const axios = require('axios');
 //   - Se actualiza automático después de cada venta.
 //
 // Cálculo (la misma regla que el panel, módulo Stock > tarjeta Flex):
-//   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas Flex
+//   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas que salen de ese depósito
 //          (ventas en collares: pack x2 = 2, pack x3 = 3) − margen
 //   Publicado por SKU = piso(Flex / unidades del pack)
-// Las publicaciones que salen por FULL no se tocan (ese stock lo maneja ML).
+// Ventas que salen de ese depósito: las de Flex y, en las familias de ENVIO_PROPIO_DESDE,
+// también las de Mercado Envíos (todo lo que no es FULL) desde la fecha indicada.
+// El stock de FULL no se toca nunca. Si una publicación tiene FULL y además depósito
+// propio (convivencia FULL + Flex), se actualiza SOLO el depósito propio, por producto
+// de ML: /user-products/{id}/stock/type/selling_address.
 //
 // GET /api/familia-stock?familia=COLLAR%20TAG%20GATOS          -> vista previa
 //     ...&aplicar=1                                             -> aplica todo
 //     ...&aplicar=1&item=MLA123                                 -> aplica solo esa
+//     ...&aplicar=1&item=MLA123&forzar=1                        -> prueba: la escribe aunque no cambie
 // GET /api/familia-stock/ultimo                                -> última corrida
 // Automático: alNotificar(ordenId) desde el webhook de órdenes.
 // La configuración (familias activas y margen) vive en el estado del panel,
@@ -32,6 +37,13 @@ const diaAR = v => fmtDia.format(new Date(v));
 const CLAVE_ENVIOS = 'jopex_familia_stock_envios';
 const CLAVE_ULTIMO = 'jopex_familia_stock_ultimo';
 const ESPERA_MS = 15000; // junta las notificaciones repetidas de una misma venta
+// Familias en las que las ventas por Mercado Envíos también salen del depósito Flex, y desde qué
+// día se descuentan (decisión del usuario, 30/11/2026: parte de 36 u). Antes de esa fecha no se
+// descuentan. La misma tabla está en panel.html: si cambia, cambiar las dos.
+const ENVIO_PROPIO_DESDE = { 'COLLAR TAG GATOS': '2026-11-30' };
+// Depósito propio de las publicaciones con FULL + Flex: en false solo se escribe pidiendo una
+// publicación puntual (item=); en true entra en la actualización automática.
+const FLEX_EN_FULL_AUTO = false;
 
 const num = v => (v === '' || v == null || isNaN(v) ? 0 : Number(v));
 const factorDe = c => (Array.isArray(c.componentes) && c.componentes.length === 1 ? Math.max(1, Number(c.componentes[0].cantidad) || 1) : 1);
@@ -67,8 +79,46 @@ module.exports = (app) => {
     return { miembros, prim, cfg: est.cfg[nombre] || {} };
   }
 
-  // Ventas Flex (pagadas) de la familia desde una fecha, en unidades físicas.
-  async function ventasFlex(c, miembros, desde, inclusivo) {
+  // Stock de un producto de ML separado por ubicación (FULL / depósito propio) y su versión.
+  async function stockPorUbicacion(c, upid) {
+    const r = await axios.get(`${c.API}/user-products/${upid}/stock`, c.auth);
+    const locs = (r.data && r.data.locations) || [];
+    const propio = locs.find(l => l.type === 'selling_address');
+    const full = locs.find(l => l.type === 'meli_facility');
+    return {
+      version: r.headers['x-version'],
+      propio: propio ? num(propio.quantity) : null,
+      full: full ? num(full.quantity) : null,
+      tipos: locs.map(l => l.type),
+    };
+  }
+
+  // Escribe SOLO el depósito propio y relee para confirmar que FULL no cambió.
+  async function escribirDepositoPropio(c, upid, cantidad) {
+    const antes = await stockPorUbicacion(c, upid);
+    if (antes.propio == null || antes.full == null) throw new Error('El producto no tiene FULL y depósito propio por separado: no se toca.');
+    if (antes.version == null) throw new Error('ML no informó la versión del stock: no se toca.');
+    await axios.put(`${c.API}/user-products/${upid}/stock/type/selling_address`, { quantity: cantidad },
+      { ...c.auth, headers: { ...c.auth.headers, 'x-version': antes.version } });
+    const despues = await stockPorUbicacion(c, upid);
+    return { antes, despues };
+  }
+
+  async function avisar(nombre, filas) {
+    const nuevas = [];
+    for (const f of filas) {
+      if (await store.marcarUnaVez(`jopex_familia_aviso:${f.item}:${f.error || f.aviso}`, 6 * 3600).catch(() => true)) nuevas.push(f);
+    }
+    if (!nuevas.length || !app.locals.enviarTelegram) return;
+    const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const texto = [`⚠️ <b>Stock Flex de ${esc(nombre)}: revisalo en Mercado Libre</b>`,
+      ...nuevas.map(f => `• ${esc(f.sku)} (${esc(f.item)}), debería quedar en ${esc(f.objetivo)} u: ${esc(f.error || f.aviso)}`)].join('\n');
+    try { await app.locals.enviarTelegram(texto); } catch (e) { console.error('[familia-stock] Telegram:', e.message); }
+  }
+
+  // Ventas pagadas de la familia que salen del depósito Flex desde una fecha, en unidades físicas.
+  // propiasDesde: día desde el que también cuentan las de Mercado Envíos (null = solo Flex).
+  async function ventasFlex(c, miembros, desde, inclusivo, propiasDesde) {
     const fac = {};
     miembros.forEach(m => { fac[m.id] = m.factor; });
     const ordenes = [];
@@ -85,6 +135,7 @@ module.exports = (app) => {
     }
     let cache = (await store.readKey(CLAVE_ENVIOS)) || {};
     let unidades = 0;
+    let propias = 0;
     const detalle = [];
     for (const o of ordenes) {
       if (o.status !== 'paid') continue;
@@ -94,22 +145,26 @@ module.exports = (app) => {
       if (!its.length) continue;
       const sid = o.shipping && o.shipping.id;
       if (!sid) continue;
-      if (!cache[sid]) {
+      // "Sin dato" no es definitivo: se vuelve a consultar en la próxima corrida.
+      if (!cache[sid] || cache[sid] === 'sin_dato') {
         const s = (await axios.get(`${c.API}/shipments/${sid}`, c.auth)).data || {};
         cache[sid] = s.logistic_type || 'sin_dato';
       }
-      if (cache[sid] !== 'self_service') continue;
+      const via = cache[sid];
+      if (via === 'fulfillment' || via === 'sin_dato') continue;
+      if (via !== 'self_service' && !(propiasDesde && dia >= propiasDesde)) continue;
       its.forEach(it => {
         const u = num(it.quantity) * fac[it.item.id];
         unidades += u;
-        detalle.push({ dia, orden: o.id, item: it.item.id, cant: num(it.quantity), unidades: u });
+        if (via !== 'self_service') propias += u;
+        detalle.push({ dia, orden: o.id, item: it.item.id, via, cant: num(it.quantity), unidades: u });
       });
     }
     await store.saveKey(CLAVE_ENVIOS, cache).catch(() => {});
-    return { unidades, detalle };
+    return { unidades, propias, detalle };
   }
 
-  async function calcular(nombre, { aplicar = false, soloItem = null, motivo = 'manual' } = {}) {
+  async function calcular(nombre, { aplicar = false, soloItem = null, forzar = false, motivo = 'manual' } = {}) {
     const est = await leerEstado();
     const { miembros, prim, cfg } = datosFamilia(est, nombre);
     if (!miembros.length) throw new Error(`No hay publicaciones en Costos con la familia "${nombre}".`);
@@ -124,12 +179,13 @@ module.exports = (app) => {
     const movNeto = movs.filter(m => m.fecha > corte && m.estado !== 'enCamino').reduce((t, m) => t + signo(m), 0);
 
     const c = await ctx();
-    const v = await ventasFlex(c, miembros, corte || desdeMov, !corte);
+    const v = await ventasFlex(c, miembros, corte || desdeMov, !corte, ENVIO_PROPIO_DESDE[nombre] || null);
     const margen = Math.max(0, num(cfg.margen));
     const flexReal = Math.max(0, base + movNeto - v.unidades);
     const pool = Math.max(0, flexReal - margen);
 
     const publicaciones = [];
+    const ubicaciones = {}; // una lectura por producto de ML (sus publicaciones comparten stock)
     for (const m of miembros) {
       const fila = { item: m.id, sku: m.sku, factor: m.factor, actual: null, objetivo: Math.floor(pool / m.factor), estado: null, logistica: null, accion: 'sin cambios' };
       try {
@@ -137,7 +193,22 @@ module.exports = (app) => {
         fila.actual = b.available_quantity;
         fila.estado = b.status;
         fila.logistica = b.shipping && b.shipping.logistic_type;
-        if (fila.logistica === 'fulfillment') { fila.accion = 'FULL: no se toca'; fila.objetivo = null; }
+        fila.up = b.user_product_id || null;
+        const pedida = soloItem === m.id;
+        if (fila.logistica === 'fulfillment') {
+          if (fila.up && !ubicaciones[fila.up]) ubicaciones[fila.up] = await stockPorUbicacion(c, fila.up);
+          const ub = fila.up ? ubicaciones[fila.up] : null;
+          if (!ub || ub.propio == null || ub.full == null) { fila.accion = 'FULL: no se toca'; fila.objetivo = null; }
+          else {
+            // FULL + depósito propio: "actual" pasa a ser el depósito propio; FULL queda solo a la vista.
+            fila.flexEnFull = true;
+            fila.full = ub.full;
+            fila.actual = ub.propio;
+            if (fila.actual !== fila.objetivo || (forzar && pedida)) {
+              fila.accion = aplicar && (pedida || (!soloItem && FLEX_EN_FULL_AUTO)) ? 'actualizar' : 'cambiaría';
+            }
+          }
+        }
         else if (Array.isArray(b.variations) && b.variations.length) { fila.accion = 'tiene variaciones: no se toca'; }
         else if (fila.actual !== fila.objetivo) {
           fila.accion = aplicar && (!soloItem || soloItem === m.id) ? 'actualizar' : 'cambiaría';
@@ -150,16 +221,25 @@ module.exports = (app) => {
     }
 
     if (aplicar) {
-      // Las publicaciones de un mismo SKU comparten el stock en ML (verificado: al actualizar una,
-      // cambian sus hermanas, y actualizarlas a la vez da 409 conflict). Se actualiza UNA por SKU.
+      // Las publicaciones de un mismo producto de ML (user_product) comparten el stock (verificado: al
+      // actualizar una, cambian sus hermanas, y actualizarlas a la vez da 409 conflict). Se actualiza
+      // UNA por producto. No alcanza con el SKU: GENERICO y la de catálogo tienen el mismo SKU pero
+      // son dos productos de ML, con stock separado.
       const hechos = {};
       const espera = ms => new Promise(r => setTimeout(r, ms));
       for (const f of publicaciones.filter(x => x.accion === 'actualizar')) {
-        const clave = (f.sku || f.item) + '|' + f.objetivo;
+        const clave = (f.up || f.item) + '|' + f.objetivo;
         if (hechos[clave]) { f.accion = 'actualizado (comparte stock con ' + hechos[clave] + ')'; continue; }
         for (let intento = 1; intento <= 3; intento++) {
           try {
-            await axios.put(`${c.API}/items/${f.item}`, { available_quantity: f.objetivo }, c.auth);
+            if (f.flexEnFull) {
+              const r = await escribirDepositoPropio(c, f.up, f.objetivo);
+              f.verificado = { propio: r.despues.propio, full_antes: r.antes.full, full_despues: r.despues.full };
+              if (r.despues.full !== r.antes.full) f.aviso = `FULL pasó de ${r.antes.full} a ${r.despues.full} durante la actualización (puede ser una venta)`;
+              else if (r.despues.propio !== f.objetivo) f.aviso = `el depósito propio quedó en ${r.despues.propio}`;
+            } else {
+              await axios.put(`${c.API}/items/${f.item}`, { available_quantity: f.objetivo }, c.auth);
+            }
             f.accion = 'actualizado';
             delete f.error;
             hechos[clave] = f.item;
@@ -173,11 +253,13 @@ module.exports = (app) => {
           }
         }
       }
+      const problemas = publicaciones.filter(f => f.accion === 'error al actualizar' || f.accion === 'error al leer' || f.aviso);
+      if (problemas.length) await avisar(nombre, problemas);
     }
 
     const reporte = {
       familia: nombre, generado_en: new Date().toISOString(), motivo, aplicado: !!aplicar, solo_item: soloItem,
-      flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, real: flexReal, margen, publicado: pool },
+      flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, ventas_envio_propio: v.propias, envio_propio_desde: ENVIO_PROPIO_DESDE[nombre] || null, real: flexReal, margen, publicado: pool },
       ventas_flex_detalle: v.detalle,
       publicaciones,
     };
@@ -228,7 +310,7 @@ module.exports = (app) => {
     const nombre = String(req.query.familia || '').trim();
     if (!nombre) return res.status(400).json({ error: 'Falta ?familia=' });
     try {
-      res.json(await calcular(nombre, { aplicar: req.query.aplicar === '1', soloItem: req.query.item ? String(req.query.item).toUpperCase() : null }));
+      res.json(await calcular(nombre, { aplicar: req.query.aplicar === '1', soloItem: req.query.item ? String(req.query.item).toUpperCase() : null, forzar: req.query.forzar === '1' }));
     } catch (e) {
       res.status(500).json({ error: e.message, detalle: e.response?.data });
     }

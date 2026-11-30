@@ -1469,12 +1469,18 @@ function fechaHoraCorta(iso) {
 // FULL), pero cada una vende por separado. Por eso, por SKU: el stock se toma UNA vez (el mayor
 // informado) y las ventas se SUMAN. Los datos propios del SKU (envíos, lotes, conteo, tiempos) viven en
 // la publicación "principal": la que ya los tiene cargados, o la primera.
-function consolidarStock(ms, sku) {
+// Familias en las que las ventas por Mercado Envíos también salen del depósito Flex, y desde qué día
+// se descuentan de ahí. La misma tabla está en routes/familia-stock.js: si cambia, cambiar las dos.
+const ENVIO_PROPIO_DESDE = { 'COLLAR TAG GATOS': '2026-11-30' };
+// fullIds: tarjetas cuya publicación sale por FULL. Un SKU puede tener además publicaciones de despacho
+// propio (ej. la de catálogo): su stock es el de Flex y no cuenta como FULL.
+function consolidarStock(ms, sku, fullIds) {
   if (ms.length === 1) return { ...ms[0], etiqueta: sku || ms[0].nombre, sku: sku || '', _miembros: [ms[0].id] };
   const tieneDatos = m => (m.envios || []).length > 0 || (m.stockFisicoBase !== '' && m.stockFisicoBase != null);
   const prim = ms.find(tieneDatos) || ms[0];
   const num = v => (v === '' || v == null || isNaN(v) ? 0 : Number(v));
-  const stockFull = ms.every(m => m.stockFull === '' || m.stockFull == null) ? prim.stockFull : Math.max(...ms.map(m => num(m.stockFull)));
+  const msFull = fullIds && ms.some(m => fullIds.has(m.id)) ? ms.filter(m => fullIds.has(m.id)) : ms;
+  const stockFull = msFull.every(m => m.stockFull === '' || m.stockFull == null) ? prim.stockFull : Math.max(...msFull.map(m => num(m.stockFull)));
   const porMes = {};
   ms.forEach(m => (m.ventasMensuales || []).forEach(v => {
     const k = (v.mes || '') + '|' + (v.anio || '');
@@ -1486,6 +1492,8 @@ function consolidarStock(ms, sku) {
   ms.forEach(m => (m.ventasDiarias || []).forEach(d => { porDia[d.fecha] = (porDia[d.fecha] || 0) + num(d.unidades); }));
   const porDiaFlex = {};
   ms.forEach(m => (m.ventasDiariasFlex || []).forEach(d => { porDiaFlex[d.fecha] = (porDiaFlex[d.fecha] || 0) + num(d.unidades); }));
+  const porDiaPropias = {};
+  ms.forEach(m => (m.ventasDiariasPropias || []).forEach(d => { porDiaPropias[d.fecha] = (porDiaPropias[d.fecha] || 0) + num(d.unidades); }));
   return {
     ...prim,
     etiqueta: sku || prim.nombre,
@@ -1495,6 +1503,7 @@ function consolidarStock(ms, sku) {
     vendidasPropias: ms.reduce((t, m) => t + num(m.vendidasPropias), 0),
     vendidasFlex: ms.reduce((t, m) => t + num(m.vendidasFlex), 0),
     ventasDiariasFlex: Object.keys(porDiaFlex).sort().map(f => ({ fecha: f, unidades: porDiaFlex[f] })),
+    ventasDiariasPropias: Object.keys(porDiaPropias).sort().map(f => ({ fecha: f, unidades: porDiaPropias[f] })),
     ventasMensuales: Object.values(porMes),
     ventasDiarias: Object.keys(porDia).sort().map(f => ({ fecha: f, unidades: porDia[f] })),
     _miembros: ms.map(m => m.id)
@@ -1515,10 +1524,11 @@ function agruparStock(stockProductos, costosProductos) {
     if (idx[k] == null) { idx[k] = grupos.length; grupos.push({ clave: k, sku: inf.sku, familia: inf.familia, logistica: '', factor: inf.factor, miembros: [] }); }
     const gg = grupos[idx[k]];
     gg.miembros.push(sp);
+    if (inf.logistica === 'fulfillment') (gg.fullIds = gg.fullIds || new Set()).add(sp.id);
     if (!gg.familia && inf.familia) gg.familia = inf.familia;
     if (inf.logistica && (!gg.logistica || inf.logistica === 'fulfillment')) gg.logistica = inf.logistica;
   });
-  grupos.forEach(g => { g.virtual = consolidarStock(g.miembros, g.sku); g.id = g.virtual.id; });
+  grupos.forEach(g => { g.virtual = consolidarStock(g.miembros, g.sku, g.fullIds); g.id = g.virtual.id; });
   return grupos;
 }
 // Pool de una familia: los SKU de una familia son el mismo producto físico (mismo lote, mismo depósito).
@@ -1536,8 +1546,10 @@ function consolidarFamilia(nombre, gs) {
   const porMes = {};
   const porDia = {};
   const porDiaFlex = {};
+  const porDiaPropias = {};
   gs.forEach(g => {
     (g.virtual.ventasDiariasFlex || []).forEach(d => { porDiaFlex[d.fecha] = (porDiaFlex[d.fecha] || 0) + num(d.unidades) * g.factor; });
+    (g.virtual.ventasDiariasPropias || []).forEach(d => { porDiaPropias[d.fecha] = (porDiaPropias[d.fecha] || 0) + num(d.unidades) * g.factor; });
     (g.virtual.ventasMensuales || []).forEach(v => {
       const k = (v.mes || '') + '|' + (v.anio || '');
       const a = porMes[k] || (porMes[k] = { id: 'vmg:' + k, mes: v.mes, anio: v.anio, unidades: 0, dias: 0 });
@@ -1558,6 +1570,7 @@ function consolidarFamilia(nombre, gs) {
     vendidasPropias: gs.reduce((t, g) => t + num(g.virtual.vendidasPropias) * g.factor, 0),
     vendidasFlex: gs.reduce((t, g) => t + num(g.virtual.vendidasFlex) * g.factor, 0),
     ventasDiariasFlex: Object.keys(porDiaFlex).sort().map(f => ({ fecha: f, unidades: porDiaFlex[f] })),
+    ventasDiariasPropias: Object.keys(porDiaPropias).sort().map(f => ({ fecha: f, unidades: porDiaPropias[f] })),
     ventasMensuales: Object.values(porMes),
     ventasDiarias: Object.keys(porDia).sort().map(f => ({ fecha: f, unidades: porDia[f] })),
     _miembros: gs.reduce((t, g) => t.concat(g.miembros.map(m => m.id)), [])
@@ -4307,7 +4320,11 @@ function calcularUbicacionesStock(p) {
   const flexBase = Number(p.flexConteo) || 0;
   const flexActivo = !!(flexCorte || flexDesdeMov);
   const flexDesde = flexCorte || flexDesdeMov;
-  const ventasFlexDesde = !flexActivo ? 0 : (p.ventasDiariasFlex || []).filter(d => d.fecha > flexCorte).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  // Ventas por Mercado Envíos que también salen del depósito Flex (solo en las familias de ENVIO_PROPIO_DESDE).
+  const propiasDesde = flexActivo && p.familia ? ENVIO_PROPIO_DESDE[p.familia] || '' : '';
+  const propiasDeFlex = propiasDesde ? (p.ventasDiariasPropias || []).filter(d => d.fecha >= propiasDesde) : [];
+  const propiasDeFlexTotal = propiasDeFlex.reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const ventasFlexDesde = !flexActivo ? 0 : (p.ventasDiariasFlex || []).concat(propiasDeFlex).filter(d => d.fecha > flexCorte).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   // Un envío a Flex "en camino" ya salió de tu depósito pero todavía no está en el depósito del courier.
   const enCaminoAFlex = movs.filter(m => m.tipo !== 'devolucion' && m.estado === 'enCamino').reduce((t, m) => t + (Number(m.unidades) || 0), 0);
   const movFlexNeto = movs.filter(m => m.fecha > flexCorte && m.estado !== 'enCamino').reduce((t, m) => t + signo(m), 0);
@@ -4323,7 +4340,7 @@ function calcularUbicacionesStock(p) {
   const hace30 = new Date(hoy.getTime() - 30 * 86400000).toISOString().slice(0, 10);
   const inicioFlex = flexDesde && flexDesde > hace30 ? flexDesde : hace30;
   const diasFlexObs = Math.max(7, Math.round((hoy - new Date(inicioFlex + 'T00:00:00')) / 86400000));
-  const vendidasFlexRecientes = (p.ventasDiariasFlex || []).filter(d => d.fecha >= inicioFlex).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const vendidasFlexRecientes = (p.ventasDiariasFlex || []).concat(propiasDeFlex).filter(d => d.fecha >= inicioFlex).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   const ritmoFlex = flexActivo ? vendidasFlexRecientes / diasFlexObs : 0;
   const flexDiasCob = Number(p.flexDiasCobertura) || 15;
   const flexObjetivo = Math.ceil(ritmoFlex * flexDiasCob);
@@ -4337,7 +4354,8 @@ function calcularUbicacionesStock(p) {
   const vendidasFlexReales = flexActivo ? (p.ventasDiariasFlex || []).filter(d => d.fecha >= flexDesde).reduce((t, d) => t + (Number(d.unidades) || 0), 0) : 0;
   const vendidasPropias = (Number(p.vendidasPropias) || 0) + Math.max(0, vendidasFlexTotal - vendidasFlexReales);
   // Depósito = lo recibido, menos lo que mandaste a FULL, menos lo que despachaste vos.
-  const depositoSugerido = Math.max(0, recibidasTotal - despachadoAFullTotal - vendidasPropias - movs.reduce((t, m) => t + signo(m), 0));
+  // Las que salieron del depósito Flex ya se descontaron al mandarlas a Flex: no se restan otra vez acá.
+  const depositoSugerido = Math.max(0, recibidasTotal - despachadoAFullTotal - (vendidasPropias - propiasDeFlexTotal) - movs.reduce((t, m) => t + signo(m), 0));
   // Control de coherencia: no podés vender por FULL más de lo que mandaste a FULL.
   const faltaDespachoFull = Math.max(0, vendidasFull - despachadoAFullTotal);
   const comprometida = Number(p.demandaComprometida) || 0;
@@ -4821,7 +4839,8 @@ function StockFamiliaML({ famSel, flexLocal }) {
     h('div', { className: 'table-section-header' }, h('h2', null, 'Stock publicado en Mercado Libre'),
       h('span', { className: 'muted' }, 'Flex en el panel: ' + flexLocal + ' u')),
     h('div', { className: 'sub-empty', style: { margin: '0 16px 8px' } },
-      'Los SKU de despacho propio de la familia publican el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). Los de FULL no se tocan.'),
+      'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca.' +
+      (ENVIO_PROPIO_DESDE[nombre] ? ' Las ventas por Mercado Envíos también se descuentan de Flex desde el ' + ENVIO_PROPIO_DESDE[nombre].split('-').reverse().join('/') + '.' : '')),
     h('div', { className: 'repo-form' },
       h('label', { className: 'fam-check' }, h('input', { type: 'checkbox', checked: !!cfg.activo, onChange: ev => setCfg('activo', ev.target.checked) }), ' Actualizar automático después de cada venta'),
       h('label', null, 'Margen de seguridad (u)', h('input', { type: 'number', min: 0, value: cfg.margen || 0, onChange: ev => setCfg('margen', Math.max(0, Number(ev.target.value) || 0)) })),
@@ -4833,14 +4852,14 @@ function StockFamiliaML({ famSel, flexLocal }) {
     mostrar && h('div', { className: 'sub-empty', style: { margin: '0 16px 8px' } },
       (mostrar.aplicado ? 'Última actualización ' + fechaHoraCorta(mostrar.generado_en) + ' (' + mostrar.motivo + '). ' : 'Vista previa. ') +
       'Flex: ' + (mostrar.flex.fecha_conteo ? 'conteo ' + mostrar.flex.conteo + ' u del ' + mostrar.flex.fecha_conteo + ', ' : '') +
-      (mostrar.flex.envios_y_devoluciones >= 0 ? '+' : '') + mostrar.flex.envios_y_devoluciones + ' u envíos/devoluciones, −' + mostrar.flex.ventas_flex + ' u vendidas = ' + mostrar.flex.real + ' u' +
+      (mostrar.flex.envios_y_devoluciones >= 0 ? '+' : '') + mostrar.flex.envios_y_devoluciones + ' u envíos/devoluciones, −' + mostrar.flex.ventas_flex + ' u vendidas' + (mostrar.flex.ventas_envio_propio ? ' (' + mostrar.flex.ventas_envio_propio + ' por Mercado Envíos)' : '') + ' = ' + mostrar.flex.real + ' u' +
       (mostrar.flex.margen ? ' − margen ' + mostrar.flex.margen : '') + ' → se publican ' + mostrar.flex.publicado + ' u.'),
     mostrar && h('div', { className: 'table-scroll' }, h('table', null,
       h('thead', null, h('tr', null, ['SKU', 'Publicación', 'Logística', 'En ML', 'Queda', ''].map(c => h('th', { key: c }, c)))),
       h('tbody', null, mostrar.publicaciones.map(x => h('tr', { key: x.item },
         h('td', null, x.sku + (x.factor > 1 ? ' (x' + x.factor + ')' : '')),
         h('td', null, h('a', { href: 'https://articulo.mercadolibre.com.ar/' + x.item.replace('MLA', 'MLA-'), target: '_blank', rel: 'noreferrer', className: 'link-btn' }, x.item)),
-        h('td', null, x.logistica === 'fulfillment' ? 'FULL' : (x.logistica || '—')),
+        h('td', null, x.flexEnFull ? 'Flex (además FULL: ' + x.full + ' u)' : x.logistica === 'fulfillment' ? 'FULL' : (x.logistica || '—')),
         h('td', null, x.actual == null ? '—' : x.actual),
         h('td', null, x.objetivo == null ? '—' : x.objetivo),
         h('td', { className: x.error ? 'hoy-mal' : 'muted' }, x.accion + (x.error ? ': ' + x.error : ''))))))));
@@ -5000,6 +5019,7 @@ async function traerStockML(cfg, productos) {
               vendidasPropias: v ? (v.unidades_vendidas_propias || 0) : viejo.vendidasPropias,
               vendidasFlex: v ? (v.unidades_vendidas_flex || 0) : (viejo.vendidasFlex || 0),
               ventasDiariasFlex: v ? (v.diarias_flex || []).map(d => ({ fecha: d.fecha, unidades: d.unidades })) : (viejo.ventasDiariasFlex || []),
+              ventasDiariasPropias: v ? (v.diarias_propias || []).map(d => ({ fecha: d.fecha, unidades: d.unidades })) : (viejo.ventasDiariasPropias || []),
               ventasDiarias: v ? (v.diarias || []).map(d => ({ fecha: d.fecha, unidades: d.unidades })) : (viejo.ventasDiarias || []),
               ventasSemanales: []
             };
@@ -5018,6 +5038,7 @@ async function traerStockML(cfg, productos) {
               vendidasPropias: v ? (v.unidades_vendidas_propias || 0) : 0,
               vendidasFlex: v ? (v.unidades_vendidas_flex || 0) : 0,
               ventasDiariasFlex: v ? (v.diarias_flex || []).map(d => ({ fecha: d.fecha, unidades: d.unidades })) : [],
+              ventasDiariasPropias: v ? (v.diarias_propias || []).map(d => ({ fecha: d.fecha, unidades: d.unidades })) : [],
               ventasDiarias: v ? (v.diarias || []).map(d => ({ fecha: d.fecha, unidades: d.unidades })) : [],
               stockFisicoBase: '',
               fechaConteoBase: hoy

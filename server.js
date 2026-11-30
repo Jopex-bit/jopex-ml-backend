@@ -211,6 +211,7 @@ const familiaStock = require('./routes/familia-stock')(app);
 app.locals.familiaStock = familiaStock;
 app.use('/api/familia-stock', requireApiKey, familiaStock.api);
 const notificaciones = require('./routes/notificaciones')(app);
+app.locals.enviarTelegram = notificaciones.enviarTelegram; // lo usa familia-stock para avisar errores
 app.use('/webhooks', notificaciones.webhook);
 app.use('/api/notificaciones', requireApiKey, notificaciones.api);
 // Guardia de ofertas: saca de ML las ofertas que dejan margen negativo y avisa por Telegram.

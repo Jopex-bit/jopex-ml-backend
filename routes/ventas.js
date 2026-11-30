@@ -149,6 +149,7 @@ module.exports = (app) => {
               unidades_propias: 0,   // vendidas y despachadas por vos (retiro / correo)
               unidades_flex: 0,      // despachadas por Flex (self_service: sale del depósito del courier)
               dias_flex: {},
+              dias_propias: {},      // envío propio por día (en algunas familias sale del depósito Flex)
               unidades_sin_dato: 0,
             };
           }
@@ -163,7 +164,10 @@ module.exports = (app) => {
             porItem[id].unidades_flex += q;
             porItem[id].dias_flex[claveDia] = (porItem[id].dias_flex[claveDia] || 0) + q;
           }
-          else if (lt) porItem[id].unidades_propias += q;
+          else if (lt) {
+            porItem[id].unidades_propias += q;
+            porItem[id].dias_propias[claveDia] = (porItem[id].dias_propias[claveDia] || 0) + q;
+          }
           else porItem[id].unidades_sin_dato += q;
         });
       });
@@ -215,6 +219,7 @@ module.exports = (app) => {
         })),
         diarias: Object.keys(x.dias).sort().map((f) => ({ fecha: f, unidades: x.dias[f] })),
         diarias_flex: Object.keys(x.dias_flex).sort().map((f) => ({ fecha: f, unidades: x.dias_flex[f] })),
+        diarias_propias: Object.keys(x.dias_propias).sort().map((f) => ({ fecha: f, unidades: x.dias_propias[f] })),
       }));
 
       const unidadesContadas = items.reduce((a, x) => a + x.unidades_total, 0);

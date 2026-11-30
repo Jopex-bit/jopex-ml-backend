@@ -115,5 +115,57 @@ module.exports = (app) => {
     }
   });
 
+  // POST /api/items/copiar-paquete   { origen: 'MLA1', destinos: ['MLA2', 'MLA3'] }
+  // Copia peso y medidas del paquete (las que declara el vendedor) de una publicación propia a otras.
+  // Sin ?confirmar=1 solo muestra qué cambiaría. No toca ningún otro atributo.
+  const PAQUETE = ['SELLER_PACKAGE_HEIGHT', 'SELLER_PACKAGE_LENGTH', 'SELLER_PACKAGE_WIDTH', 'SELLER_PACKAGE_WEIGHT'];
+  router.post('/copiar-paquete', async (req, res) => {
+    const { origen, destinos } = req.body || {};
+    if (!origen || !Array.isArray(destinos) || !destinos.length || destinos.length > 10) {
+      return res.status(400).json({ error: 'Faltan "origen" y "destinos" (hasta 10).' });
+    }
+    try {
+      const token = await app.locals.getAccessTokenValido();
+      const uid = String(app.locals.leerTokens().user_id);
+      const auth = { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 };
+      const leer = async (id) => {
+        const b = (await axios.get(`${app.locals.ML_API}/items/${encodeURIComponent(id)}`, auth)).data;
+        if (String(b.seller_id) !== uid) throw new Error(`${id} no es una publicación propia.`);
+        const paquete = {};
+        PAQUETE.forEach((k) => {
+          const a = (b.attributes || []).find((x) => x.id === k);
+          paquete[k] = a ? a.value_name || null : null;
+        });
+        return paquete;
+      };
+      const base = await leer(origen);
+      if (PAQUETE.some((k) => !base[k])) {
+        return res.status(400).json({ error: 'La publicación de origen no tiene el paquete completo.', origen: base });
+      }
+      // Primero se leen todas: si alguna no es propia o no existe, no se cambia ninguna.
+      const resultados = [];
+      for (const id of destinos) resultados.push({ item: id, antes: await leer(id) });
+      if (req.query.confirmar === '1') {
+        for (const fila of resultados) {
+          try {
+            await axios.put(`${app.locals.ML_API}/items/${encodeURIComponent(fila.item)}`, {
+              attributes: PAQUETE.map((k) => ({ id: k, value_name: base[k] })),
+            }, auth);
+            fila.despues = await leer(fila.item);
+            fila.ok = PAQUETE.every((k) => fila.despues[k] === base[k]);
+          } catch (e) {
+            fila.ok = false;
+            fila.error = e.response?.data?.message || e.message;
+            fila.causa = e.response?.data?.cause || null;
+          }
+        }
+      }
+      res.json({ aplicado: req.query.confirmar === '1', origen: base, resultados });
+    } catch (err) {
+      console.error(err.response?.data || err.message);
+      res.status(500).json({ error: 'No se pudo copiar el paquete.', detalle: err.response?.data?.message || err.message });
+    }
+  });
+
   return router;
 };
