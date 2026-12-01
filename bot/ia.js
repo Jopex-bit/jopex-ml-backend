@@ -44,7 +44,7 @@ function instrucciones(base) {
     `<fila numero="${f.id}">`,
     `Responde: ${f.responde}`,
     f.limite ? `Límite: ${f.limite}` : '',
-    `Texto: ${f.especial === 'garantia' ? '(la garantía que figura en la publicación)' : f.texto}`,
+    `Texto: ${f.texto}`,
     '</fila>',
   ].filter(Boolean).join('\n')).join('\n');
 

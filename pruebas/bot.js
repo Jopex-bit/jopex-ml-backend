@@ -140,7 +140,7 @@ const callar = async (f) => { const e = console.error; console.error = () => {};
     for (const f of BASE.filas) {
       const b = mundo(); preguntar(1, 'consulta'); M.eleccion = elige('responder', [f.id]);
       await llega(b, 1);
-      const texto = f.especial === 'garantia' ? 'Garantía del vendedor: 30 días.' : f.texto;
+      const texto = f.texto;
       assert.strictEqual(reg(1).texto, texto + ' ' + (f.cierre || CIERRE), 'fila ' + f.id);
     }
   });
@@ -270,12 +270,16 @@ const callar = async (f) => { const e = console.error; console.error = () => {};
       assert.strictEqual(M.publicadas.length, 0, cambiar.toString());
     }
   });
-  await prueba('si cambia la garantía, pide otra aprobación y el botón viejo no sirve', async () => {
+  await prueba('garantía: sale el texto aprobado, y si la publicación deja de decir 30 días antes de aprobar, no publica', async () => {
     const b = mundo(); preguntar(1, 'que garantia tiene?'); M.eleccion = elige('responder', [16]); await llega(b, 1);
+    assert.strictEqual(reg(1).texto, fila(16).texto + ' ' + CIERRE);
+    assert(reg(1).texto.startsWith('Tiene garantía del vendedor de 30 días. Si lo recibís'));
     const viejo = boton('ap'); M.items.MLA1.warranty = 'Garantía de fábrica: 6 meses';
-    await tocar(b, viejo); await tocar(b, viejo); assert.strictEqual(M.publicadas.length, 0);
-    await tocar(b, boton('ap'));
-    assert.strictEqual(M.publicadas[0].text, 'Garantía de fábrica: 6 meses. ' + CIERRE);
+    await tocar(b, viejo); await tocar(b, viejo);
+    assert.strictEqual(M.publicadas.length, 0);
+    assert(ultimo().text.includes('ya no informa una garantía'));
+    M.items.MLA1.warranty = 'Garantía del vendedor: 30 días';
+    await tocar(b, viejo); assert.strictEqual(M.publicadas[0].text, fila(16).texto + ' ' + CIERRE);
   });
   await prueba('sin garantía informada, consulta', async () => {
     const b = mundo(); preguntar(1, 'garantia?'); M.items.MLA1.warranty = null; M.eleccion = elige('responder', [16]);

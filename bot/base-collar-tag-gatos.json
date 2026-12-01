@@ -39,9 +39,9 @@
       "especial": "packs" },
     { "id": 15, "responde": "Si hacen factura y de qué tipo (A, B o C).", "limite": "No usar si ya compró y pide su factura: eso es posventa.",
       "texto": "Somos monotributistas y emitimos factura C. No emitimos factura A ni B." },
-    { "id": 16, "responde": "Qué garantía tiene.", "limite": "Solo garantía. No responde por cambios ni devoluciones. No usar si ya lo compró.",
-      "texto": "",
-      "especial": "garantia" },
+    { "id": 16, "responde": "Qué garantía tiene y si se puede devolver.", "limite": "No usar si ya lo compró ni para pedir un reclamo.",
+      "texto": "Tiene garantía del vendedor de 30 días. Si lo recibís y no es lo que esperabas, tenés 30 días para devolverlo gratis.",
+      "exige_garantia": "30 días" },
     { "id": 17, "responde": "Cuándo llega o cuánto tarda el envío.", "limite": "No promete fechas. No responde el costo del envío ni si hay retiro en persona. No usar si ya lo compró.",
       "texto": "La fecha estimada aparece en la publicación cuando ingresás tu ubicación." }
   ]

@@ -220,11 +220,9 @@ module.exports = (app, opciones = {}) => {
     const filas = ids.map((id) => BASE.filas.find((f) => f.id === id));
     if (!filas.length || filas.some((f) => !f)) return { falta: 'Hay una fila que ya no está en la base.' };
     for (const f of filas) {
-      if (f.especial === 'garantia') {
-        const g = String(item.warranty || '').trim();
-        if (!g) return { falta: 'La publicación no informa la garantía.' };
-        partes.push(/[.!]$/.test(g) ? g : g + '.');
-        continue;
+      // El texto aprobado habla de una garantía concreta: solo sale si la publicación todavía la dice.
+      if (f.exige_garantia && !String(item.warranty || '').includes(f.exige_garantia)) {
+        return { falta: 'La publicación ya no informa una garantía de ' + f.exige_garantia + '.' };
       }
       if (f.especial === 'packs') {
         const p = await packsConvienen();
