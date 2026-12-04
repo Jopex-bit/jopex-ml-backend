@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#343434">
+<title>JOPEX · Tu collar TAG</title>
+<link rel="icon" type="image/png" href="logo-jopex.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;900&family=IBM+Plex+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+  /* Manual de marca JOPEX v2: grafito de base, petróleo para bloques, verde solo para señalar.
+     Botones verdes con texto grafito (nunca blanco). Archivo 900 + 400, IBM Plex Mono para datos. */
+  :root {
+    --grafito: #343434; --grafito-alto: #3E3E3E; --linea: #4A4A4A; --petroleo: #1F4962;
+    --verde: #80B559; --hueso: #F2F3EF; --gris: #9A9A94;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--grafito); color: var(--hueso); font-family: 'Archivo', 'Archivo Narrow', 'Roboto Condensed', 'Helvetica Neue', sans-serif; font-weight: 400; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+  main { max-width: 520px; margin: 0 auto; padding: 28px 20px 40px; }
+  header img { height: 44px; width: auto; display: block; }
+  h1 { font-weight: 900; font-size: 34px; line-height: 1.15; margin-top: 26px; letter-spacing: -.01em; }
+  .bajada { margin-top: 12px; font-size: 17px; color: var(--hueso); opacity: .9; }
+  section { margin-top: 22px; background: var(--grafito-alto); border: 1px solid var(--linea); border-radius: 18px; padding: 20px; }
+  section.contacto { background: var(--petroleo); border-color: var(--petroleo); }
+  h2 { font-weight: 900; font-size: 22px; line-height: 1.35; display: flex; align-items: center; gap: 10px; }
+  h2 svg { flex: none; width: 24px; height: 24px; stroke: var(--verde); }
+  section p { margin-top: 8px; font-size: 16px; }
+  video { display: block; width: 100%; max-height: 72vh; margin-top: 14px; border-radius: 12px; background: #000; }
+  .boton { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 16px; padding: 15px 18px; border-radius: 14px; background: var(--verde); color: var(--grafito); font-weight: 900; font-size: 17px; text-decoration: none; }
+  .boton svg { width: 22px; height: 22px; stroke: var(--grafito); flex: none; }
+  .boton:active { transform: scale(.98); }
+  .dato { font-family: 'IBM Plex Mono', monospace; font-size: 14px; color: var(--gris); margin-top: 10px; text-align: center; }
+  .contacto .dato { color: var(--hueso); opacity: .85; }
+  .dato a { color: inherit; }
+  footer { margin-top: 32px; text-align: center; font-family: 'IBM Plex Mono', monospace; font-size: 13px; color: var(--gris); }
+  svg { fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+</style>
+</head>
+<body>
+<main>
+  <header><img src="logo-jopex.png" alt="JOPEX"></header>
+
+  <h1>Tu collar TAG, paso a paso</h1>
+  <p class="bajada">Gracias por tu compra. Acá tenés todo para activarlo y usarlo bien. Si tenés una duda, te respondemos.</p>
+
+  <section>
+    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M10 8l6 4-6 4z"/></svg>Mirá cómo se activa</h2>
+    <p>Encendido del TAG y vinculación con tu celular.</p>
+    <video controls playsinline preload="metadata" poster="video-portada.jpg">
+      <source src="video-activar-tag.mp4" type="video/mp4">
+      Tu navegador no puede reproducir el video. <a href="video-activar-tag.mp4">Descargalo acá</a>.
+    </video>
+  </section>
+
+  <section>
+    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v6"/><path d="M9 14l3 3 3-3"/></svg>Guía para convivir con tu gato</h2>
+    <p>Señales de tu gato, cómo prevenir escapes, el ajuste del collar y cómo funciona el TAG.</p>
+    <a class="boton" href="guia-jopex-tu-gato-mas-protegido.pdf" download>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>Descargar la guía
+    </a>
+    <p class="dato">PDF · 2 MB</p>
+  </section>
+
+  <section class="contacto">
+    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3 21l1.6-5.3A8.5 8.5 0 1 1 21 12z"/></svg>¿Tenés una consulta?</h2>
+    <p>Escribinos por WhatsApp y te respondemos.</p>
+    <a class="boton" href="https://wa.me/543624749299?text=Hola!%20compr%C3%A9%20el%20collar%20TAG%20JOPEX%20y%20quiero%20realizar%20una%20consulta%3A" target="_blank" rel="noopener">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3 21l1.6-5.3A8.5 8.5 0 1 1 21 12z"/></svg>Escribir por WhatsApp
+    </a>
+    <p class="dato"><a href="tel:+543624749299">+54 362 474-9299</a></p>
+  </section>
+
+  <footer>JOPEX · Te mostramos cómo funciona</footer>
+</main>
+</body>
+</html>
