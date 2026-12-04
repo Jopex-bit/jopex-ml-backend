@@ -225,6 +225,10 @@ botPreguntas.programar();
 const guardiaOfertas = require('./routes/guardia-ofertas')(app, notificaciones.enviarTelegram);
 app.use('/api/guardia-ofertas', requireApiKey, guardiaOfertas.api);
 guardiaOfertas.programar();
+// Aviso por Telegram de collares entregados para mandarles la guía (arranca apagado).
+const guiaPostventa = require('./routes/guia-postventa')(app, notificaciones.enviarTelegram);
+app.use('/api/guia-postventa', requireApiKey, guiaPostventa.api);
+guiaPostventa.programar();
 
 // ---------------------------------------------------------------------------
 // Panel web: login + servir el HTML
