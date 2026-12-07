@@ -61,24 +61,35 @@ function tipoEnvio(lt) {
 // directamente "fuera de su área de cobertura".
 // ---------------------------------------------------------------------------
 const EMPAQUETADO_NOVAFLEX = 1500;
+// Tarifas por zona (sin IVA) según la fecha de la venta: la lista nueva rige
+// para las ventas desde su fecha 'desde' inclusive (lista de Novaflex del 07/12/2026).
+const TARIFAS_NOVAFLEX = [
+  { desde: '2026-12-07', tarifas: { 'CABA': 4500, 'Cordón 1': 4900, 'Cordón 2': 6700, 'Cordón 3': 8900 } },
+  { desde: '0000-00-00', tarifas: { 'CABA': 4300, 'Cordón 1': 4500, 'Cordón 2': 6300, 'Cordón 3': 8300 } },
+];
+function tarifaNovaflex(zona, dia) {
+  const d = String(dia || '9999-99-99');
+  const lista = TARIFAS_NOVAFLEX.find(t => d >= t.desde) || TARIFAS_NOVAFLEX[0];
+  return lista.tarifas[zona] != null ? lista.tarifas[zona] : null;
+}
 const ZONAS_NOVAFLEX = [
-  { zona: 'CABA', tarifa: 4300 },
+  { zona: 'CABA' },
   {
-    zona: 'Cordón 1', tarifa: 4500,
+    zona: 'Cordón 1',
     nombres: ['vicente lopez', 'san isidro', 'san martin', 'general san martin', 'tres de febrero',
       'hurlingham', 'ituzaingo', 'moron', 'ramos mejia', 'lomas del mirador', 'villa luzuriaga',
       'san justo', 'la tablada', 'villa madero', 'tapiales', 'aldo bonzi', 'lomas de zamora',
       'lanus', 'avellaneda'],
   },
   {
-    zona: 'Cordón 2', tarifa: 6300,
+    zona: 'Cordón 2',
     nombres: ['villa celina', 'ciudad de evita', 'isidro casanova', 'rafael castillo',
       'gonzalez catan', 'laferrere', 'virrey del pino', '20 de junio', 'san fernando',
       'san miguel', 'malvinas argentinas', 'jose c paz', 'moreno', 'merlo', 'esteban echeverria',
       'almirante brown', 'quilmes', 'florencio varela', 'berazategui', 'ezeiza'],
   },
   {
-    zona: 'Cordón 3', tarifa: 8300,
+    zona: 'Cordón 3',
     nombres: ['zarate', 'campana', 'cardales', 'escobar', 'pilar', 'tigre', 'lujan',
       'general rodriguez', 'marcos paz', 'canuelas', 'san vicente', 'presidente peron',
       'la plata', 'ensenada', 'berisso', 'del viso', 'derqui', 'garin', 'guernica',
@@ -93,16 +104,16 @@ function normalizarTexto(s) {
 // provincia no es CABA/Buenos Aires, Novaflex no cubre esa zona. { zona:
 // null, fueraDeAlcance: false } = es Buenos Aires pero ninguna localidad
 // conocida matcheó (localidad nueva o mal escrita, revisar a mano).
-function zonaNovaflex(provincia, localidad) {
+function zonaNovaflex(provincia, localidad, dia) {
   const prov = normalizarTexto(provincia);
   if (!prov) return null;
-  if (prov === 'capital federal') return { zona: 'CABA', tarifa: 4300 };
+  if (prov === 'capital federal') return { zona: 'CABA', tarifa: tarifaNovaflex('CABA', dia) };
   if (prov !== 'buenos aires') return { zona: null, fueraDeAlcance: true };
   const loc = normalizarTexto(localidad);
   if (!loc) return null;
   for (const z of ZONAS_NOVAFLEX) {
     if (!z.nombres) continue;
-    if (z.nombres.some(n => loc === n || loc.includes(n))) return { zona: z.zona, tarifa: z.tarifa };
+    if (z.nombres.some(n => loc === n || loc.includes(n))) return { zona: z.zona, tarifa: tarifaNovaflex(z.zona, dia) };
   }
   return { zona: null, fueraDeAlcance: false };
 }
@@ -192,7 +203,7 @@ module.exports = (app) => {
   }
 
   // Tipo de envío, provincia y quién paga cuánto. null si ML no respondió.
-  async function leerEnvio(ctx, sid) {
+  async function leerEnvio(ctx, sid, dia) {
     const out = { tipo: null, provincia: null, vendedor: null, comprador: null, ok: false };
     try {
       const r = await axios.get(`${ctx.API}/shipments/${sid}`, { ...ctx.auth, timeout: 10000 });
@@ -209,7 +220,7 @@ module.exports = (app) => {
         out.localidad = localidad;
         out.cp = ra && ra.zip_code ? ra.zip_code : null;
         out.barrio = ra && ra.neighborhood ? ra.neighborhood.name || null : null;
-        const zona = zonaNovaflex(out.provincia, localidad);
+        const zona = zonaNovaflex(out.provincia, localidad, dia);
         if (zona) {
           out.zona_novaflex = zona;
           if (zona.tarifa != null) out.costo_novaflex_estimado = zona.tarifa + EMPAQUETADO_NOVAFLEX;
@@ -344,7 +355,9 @@ module.exports = (app) => {
       const previo = await conCache(store, c => ({ ordenes: c.ordenes, ads_diario: c.ads_diario }), true);
       const nuevas = crudas.map(normalizarOrden);
       const pedirEnvio = {};
+      const diaEnvio = {};
       nuevas.forEach(o => {
+        if (o.envio_id && (!diaEnvio[o.envio_id] || o.dia < diaEnvio[o.envio_id])) diaEnvio[o.envio_id] = o.dia;
         const vieja = previo.ordenes[o.id];
         // Si es Flex, el envío cacheado tiene que traer ya la zona Novaflex
         // calculada (campo agregado después); si no, hay que repedirlo aunque
@@ -361,7 +374,7 @@ module.exports = (app) => {
       let enviosFallidos = 0;
       for (let i = 0; i < ids.length; i += 5) {
         await Promise.all(ids.slice(i, i + 5).map(async sid => {
-          pedirEnvio[sid] = await leerEnvio(ctx, sid);
+          pedirEnvio[sid] = await leerEnvio(ctx, sid, diaEnvio[sid]);
           if (!pedirEnvio[sid].ok) enviosFallidos++;
         }));
       }

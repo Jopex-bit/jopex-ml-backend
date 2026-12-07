@@ -1627,10 +1627,10 @@ function margenConPrecio(precio, p, costo, tasasCuotas) {
 // Margen neto = Precio − cargo % − cargo fijo − cuotas − envío − retención IIBB − costo.
 // El envío y el cargo fijo cambian con el precio (sobre todo al cruzar $33.000), por eso cada
 // precio se recalcula entero. Los puntos clave se confirman después con ML (/api/costos/simular).
-// Flex: promedio de las 4 zonas de Novaflex (CABA 4.300, C1 4.500, C2 6.300, C3 8.300) + empaquetado
+// Flex: promedio de las 4 zonas de Novaflex vigentes desde 07/12/2026 (CABA 4.500, C1 4.900, C2 6.700, C3 8.900) + empaquetado
 // 1.500. ML acredita el envío que paga el comprador debajo de $33.000 (promedio de sus zonas 4.990 /
 // 6.990 / 8.990 / 10.490) y, desde $33.000, una bonificación del 10 % de ese valor.
-const FLEX_COSTO_PROMEDIO = (4300 + 4500 + 6300 + 8300) / 4 + 1500;
+const FLEX_COSTO_PROMEDIO = (4500 + 4900 + 6700 + 8900) / 4 + 1500;
 const FLEX_ZONA_ML_PROMEDIO = (4990 + 6990 + 8990 + 10490) / 4;
 function envioNetoDe(precio, m, envioConfirmadoML) {
   if (esFlexCosto(m)) {
@@ -7472,9 +7472,9 @@ function dashFijos(desde, hasta) {
 function dashCostoFlex(o, cpZonas, manual) {
   const e = o.envio || {};
   const z = envZona({ envio_id: o.envio_id, provincia: e.provincia, cp: e.cp, localidad: e.localidad, barrio: e.barrio }, cpZonas || {}, manual || {});
-  let tarifa = NOVAFLEX_TARIFAS[z.zona];
+  let tarifa = novaflexTarifa(z.zona, o.dia);
   // Órdenes viejas en cache sin CP/localidad: usamos la zona que ya había calculado el servidor.
-  if (tarifa == null && e.zona_novaflex && e.zona_novaflex.zona) { z.zona = e.zona_novaflex.zona; tarifa = NOVAFLEX_TARIFAS[z.zona]; }
+  if (tarifa == null && e.zona_novaflex && e.zona_novaflex.zona) { z.zona = e.zona_novaflex.zona; tarifa = novaflexTarifa(z.zona, o.dia); }
   if (tarifa == null) return { costo: null, zona: z.zona, mensajeria: null, credito: 0 };
   const credito = (Number(e.comprador) || 0) + (Number(e.bonificacion) || 0);
   const mensajeria = tarifa + NOVAFLEX_EMPAQUETADO;
@@ -7941,7 +7941,18 @@ function DashboardPanel({ productosCosto, seleccion, irA, titulo }) {
 // 3) la tabla de códigos postales (se completa sola con cada envío clasificado
 // y la podés cargar entera con la lista de Novaflex), 4) el nombre de la
 // localidad/partido según el PDF de tarifas de Novaflex.
-const NOVAFLEX_TARIFAS = { 'CABA': 4300, 'Cordón 1': 4500, 'Cordón 2': 6300, 'Cordón 3': 8300 };
+// Tarifas por zona (sin IVA) según la fecha de la VENTA: cada lista rige desde su 'desde' inclusive.
+const NOVAFLEX_TARIFAS_HIST = [
+  { desde: '2026-12-07', tarifas: { 'CABA': 4500, 'Cordón 1': 4900, 'Cordón 2': 6700, 'Cordón 3': 8900 } },
+  { desde: '0000-00-00', tarifas: { 'CABA': 4300, 'Cordón 1': 4500, 'Cordón 2': 6300, 'Cordón 3': 8300 } },
+];
+// Lista vigente hoy (para validar zonas y mostrar en pantalla).
+const NOVAFLEX_TARIFAS = NOVAFLEX_TARIFAS_HIST[0].tarifas;
+function novaflexTarifa(zona, dia) {
+  const d = String(dia || '9999-99-99').slice(0, 10);
+  const lista = NOVAFLEX_TARIFAS_HIST.find(t => d >= t.desde) || NOVAFLEX_TARIFAS_HIST[0];
+  return lista.tarifas[zona] != null ? lista.tarifas[zona] : null;
+}
 const NOVAFLEX_EMPAQUETADO = 1500;
 const NOVAFLEX_ZONAS = ['CABA', 'Cordón 1', 'Cordón 2', 'Cordón 3'];
 // Partidos/localidades por zona (PDF de Novaflex) + localidades conocidas de cada partido.
@@ -8054,7 +8065,7 @@ function CostosEnvioPanel() {
   const envios = (data && data.envios) || [];
   const filas = envios.map(e => {
     const z = envZona(e, cpZonas, manual);
-    const tarifa = NOVAFLEX_TARIFAS[z.zona];
+    const tarifa = novaflexTarifa(z.zona, e.dia_venta || e.fecha_venta);
     return { e, ...z, tarifa: tarifa != null ? tarifa : null, total: tarifa != null ? tarifa + NOVAFLEX_EMPAQUETADO : null, credito: envCredito(e) };
   });
 
@@ -8176,7 +8187,7 @@ function CostosEnvioPanel() {
         data && h('span', { className: 'muted dash-actualizado' }, 'Actualizado ' + fechaHoraCorta(data.generado_en)),
         h('button', { type: 'button', className: 'add-btn sync-btn', disabled: cargando, onClick: cargar }, cargando ? 'Actualizando…' : 'Actualizar'))),
     error && h('div', { className: 'competencia-error' }, error),
-    h('div', { className: 'data-note' }, 'Tarifas Novaflex: ' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS[z])).join(' · ') + ' · + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) + ' por envío. Se cuentan los envíos entregados, agrupados por semana (lunes a domingo) según la fecha de entrega.'),
+    h('div', { className: 'data-note' }, 'Tarifas Novaflex (sin IVA) desde el 07/12/2026: ' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS[z])).join(' · ') + ' · + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) + ' por envío. Las ventas anteriores al 07/12 usan la lista previa (' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS_HIST[1].tarifas[z])).join(' · ') + '). Se cuentan los envíos entregados, agrupados por semana (lunes a domingo) según la fecha de entrega.'),
     !data && !error && h('div', { className: 'sub-empty' }, cargando ? 'Trayendo tus envíos Flex de Mercado Libre…' : 'Sin datos todavía.'),
     data && h('div', { className: 'kpi-row dash-kpis' },
       kpi('Envíos Flex entregados', String(entregados.length), otros.length ? otros.length + ' más en curso o cancelados' : 'desde el ' + envDM(desde), 'blue'),

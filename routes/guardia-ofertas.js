@@ -29,7 +29,8 @@ const CLAVE_IIBB = 'jopex_iibb_promedio';
 const UMBRAL_ENVIO_GRATIS = 33000;
 // Flex: promedio de las zonas de Novaflex + empaquetado; ML acredita el envío del comprador
 // debajo de $33.000 (promedio de sus zonas) y una bonificación del 10 % desde $33.000.
-const FLEX_COSTO = (4300 + 4500 + 6300 + 8300) / 4 + 1500;
+// Tarifas Novaflex vigentes desde el 07/12/2026: CABA 4.500, C1 4.900, C2 6.700, C3 8.900 (sin IVA).
+const FLEX_COSTO = (4500 + 4900 + 6700 + 8900) / 4 + 1500;
 const FLEX_ZONA_ML = (4990 + 6990 + 8990 + 10490) / 4;
 // Tipos de promoción con precio por publicación (los cupones no tienen precio propio).
 const TIPOS = new Set(['LIGHTNING', 'SMART_LIGHTNING', 'DEAL', 'SMART', 'PRICE_DISCOUNT', 'UNHEALTHY_STOCK',
