@@ -698,7 +698,7 @@ const EVOLUCION_GUIA_CAMPOS = [
   { campo: 'Anulaciones de cargos', signo: '+', fuente: 'Suma de dos partes. (1) Anulaciones dentro de la factura: filas "Anulación del cargo..." (negativas) del Reporte de Facturación de ML, incluidas las de publicidad; en la factura: "Anulaciones de cargos". (2) Notas de crédito del período: factura, "Cobros automáticos y pagos" > "Anulaciones de cargos en nota de crédito".', nota: 'Se carga en positivo porque reduce el costo. Control de las notas de crédito: el importe tiene que coincidir en tres lugares: cargos "Anulado en nota de crédito" del Excel, Reporte de Notas de crédito y Reporte de Pagos. Ojo: el reporte de notas de crédito se nombra por el mes en que se EMITIÓ la nota, no por el de la venta: usá el que coincida con la factura.' },
   { campo: 'Costo de mercadería', signo: '+', fuente: 'No sale de ningún reporte de ML. Es el costo de las unidades vendidas: unidades vendidas netas de anuladas × costo unitario (módulo Costos).', nota: 'Las ventas anuladas vuelven al stock, así que sus unidades no deberían contar. Pendiente: definir cómo se calcula cada mes.' },
   { campo: 'Envíos Full', signo: '+', fuente: 'No sale de ML. Es lo que pagás por despachar mercadería a FULL (Andreani): facturas o comprobantes de Andreani del período.', nota: 'No confundir con "Costos FULL", que es el almacenamiento que cobra ML.' },
-  { campo: 'Envíos Flex', signo: '+', fuente: 'No sale de ML. Es lo que le pagás a la mensajería Flex (Novaflex, sin IVA) por los envíos de las ventas del período: módulo Costos de envío del panel (tarifa de la zona + empaquetado), controlado contra lo que cobra Novaflex.', nota: 'La bonificación que ML acredita por envíos Flex no se resta acá.' },
+  { campo: 'Envíos Flex', signo: '+', fuente: 'No sale de ML. Es lo que le pagás a la mensajería Flex (Novaflex, sin IVA) por los envíos de las ventas del período: módulo Costos de envío del panel (tarifa de la zona + empaquetado). Controlalo contra los cobros de Novaflex que cargás en ese módulo.', nota: 'La bonificación que ML acredita por envíos Flex no se resta acá.' },
   { campo: 'Ads', signo: '+', fuente: 'Reporte de Facturación de ML: "Cargo por campaña de publicidad de Product Ads" (bruto). Es lo mismo que el pago del Reporte de Pagos y facturas y que "Cargos por publicidad" de la factura.', nota: 'Control: el pago voluntario del período es igual a Ads − anulaciones de publicidad (+ Full, si lo cobraron en el mismo pago). Las anulaciones de Ads van en Anulaciones de cargos.' },
   { campo: 'Nubimetrics', signo: '+', fuente: 'Suscripción mensual a Nubimetrics (hoy $101.035). Comprobante de Nubimetrics.', nota: 'No viene de ML.' }
 ];
@@ -8038,6 +8038,14 @@ function envSumar(iso, n) { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate
 const envDM = iso => iso ? iso.slice(8, 10) + '/' + iso.slice(5, 7) : '—';
 const envLeer = (k, def) => { try { const s = window.localStorage.getItem(k); return s ? JSON.parse(s) : def; } catch (e) { return def; } };
 let enviosCache = null;
+// Importe escrito a mano: "21.300", "21300" o "21.300,50".
+function envImporte(v) {
+  const t = String(v == null ? '' : v).trim().replace(/\$/g, '').replace(/\s/g, '');
+  if (!t) return NaN;
+  const n = Number(t.includes(',') ? t.replace(/\./g, '').replace(',', '.') : t.replace(/\.(?=\d{3}(\D|$))/g, ''));
+  return isFinite(n) ? n : NaN;
+}
+const envHoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
 
 function CostosEnvioPanel() {
   const h = React.createElement;
@@ -8049,6 +8057,13 @@ function CostosEnvioPanel() {
   const [manual, setManual] = React.useState(() => envLeer('jopex_envios_zona_manual', {}));
   const [verTabla, setVerTabla] = React.useState(false);
   const [pegado, setPegado] = React.useState('');
+  // Cobros reales de Novaflex: [{ id, fecha, importe, nota, envios: [{ id, entrega, venta, estimado }] }]
+  const [cobros, setCobros] = React.useState(() => envLeer('jopex_novaflex_cobros', []));
+  const formVacio = () => ({ id: null, fecha: envHoy(), importe: '', nota: '', sel: {} });
+  const [form, setForm] = React.useState(null);
+  const [abierto, setAbierto] = React.useState(null);
+  const [aviso, setAviso] = React.useState('');
+  React.useEffect(() => { try { window.localStorage.setItem('jopex_novaflex_cobros', JSON.stringify(cobros)); } catch (e) {} }, [cobros]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_desde', JSON.stringify(desde)); } catch (e) {} }, [desde]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_cp_zonas', JSON.stringify(cpZonas)); } catch (e) {} }, [cpZonas]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_zona_manual', JSON.stringify(manual)); } catch (e) {} }, [manual]);
@@ -8100,6 +8115,58 @@ function CostosEnvioPanel() {
   const neto = aPagar - acreditado;
   const conZona = entregados.filter(f => f.total != null).length;
 
+  // ---- Cobros de Novaflex contra lo estimado, y previsión del próximo cobro ----
+  const filaPorId = {};
+  filas.forEach(f => { filaPorId[String(f.e.envio_id)] = f; });
+  const cobroDe = {};
+  cobros.forEach(c => (c.envios || []).forEach(x => { cobroDe[String(x.id)] = c; }));
+  const estimadoEnvio = x => { const f = filaPorId[String(x.id)]; return f ? f.total : (x.estimado != null ? x.estimado : null); };
+  const resumenCobro = c => {
+    const lista = c.envios || [];
+    const estimado = lista.reduce((t, x) => t + (estimadoEnvio(x) || 0), 0);
+    const sinZona = lista.filter(x => estimadoEnvio(x) == null).length;
+    const fuera = lista.filter(x => !filaPorId[String(x.id)]).length;
+    return { estimado, sinZona, fuera, dif: Number(c.importe) - estimado };
+  };
+  const cobrosOrd = cobros.slice().sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+  const totCobrado = cobros.reduce((t, c) => t + (Number(c.importe) || 0), 0);
+  const totEstimadoCobros = cobros.reduce((t, c) => t + resumenCobro(c).estimado, 0);
+  const pendientes = entregados.filter(f => !cobroDe[String(f.e.envio_id)]);
+  const proximo = pendientes.reduce((t, f) => t + (f.total || 0), 0);
+  const enCamino = otros.filter(f => ['shipped', 'ready_to_ship', 'handling'].includes(f.e.estado));
+  const enCaminoMonto = enCamino.reduce((t, f) => t + (f.total || 0), 0);
+  const ultimoCobro = cobrosOrd[0];
+
+  // Formulario: envíos entregados que no están en otro cobro (al editar, también los del propio cobro).
+  const elegibles = form ? entregados.filter(f => { const c = cobroDe[String(f.e.envio_id)]; return !c || c.id === form.id; }) : [];
+  const elegidos = form ? elegibles.filter(f => form.sel[String(f.e.envio_id)]) : [];
+  const estimadoElegidos = elegidos.reduce((t, f) => t + (f.total || 0), 0);
+  const importeForm = form ? envImporte(form.importe) : NaN;
+  const semanasForm = [];
+  elegibles.forEach(f => {
+    const l = envLunes(f.e.dia_entrega || f.e.dia_venta);
+    let sm = semanasForm.find(x => x.lunes === l);
+    if (!sm) { sm = { lunes: l, filas: [] }; semanasForm.push(sm); }
+    sm.filas.push(f);
+  });
+  semanasForm.sort((a, b) => a.lunes.localeCompare(b.lunes));
+  const marcar = (lista, valor) => setForm(fm => { const sel = { ...fm.sel }; lista.forEach(f => { if (valor) sel[String(f.e.envio_id)] = true; else delete sel[String(f.e.envio_id)]; }); return { ...fm, sel }; });
+  const guardarCobro = () => {
+    if (!form.fecha) { setAviso('Falta la fecha del cobro.'); return; }
+    if (!(importeForm > 0)) { setAviso('Escribí el importe que cobró Novaflex (por ejemplo 21.300).'); return; }
+    const envs = elegidos.map(f => ({ id: String(f.e.envio_id), entrega: f.e.dia_entrega || null, venta: String(f.e.pack || f.e.ordenes[0]), estimado: f.total }));
+    // Al editar, se conservan los envíos del cobro que ya no aparecen en la lista (fuera del rango "Desde").
+    const previos = form.id ? ((cobros.find(c => c.id === form.id) || {}).envios || []).filter(x => !filaPorId[String(x.id)]) : [];
+    const c = { id: form.id || ('nf' + Date.now()), fecha: form.fecha, importe: importeForm, nota: form.nota.trim(), envios: previos.concat(envs) };
+    setCobros(p => form.id ? p.map(x => x.id === form.id ? c : x) : p.concat([c]));
+    setForm(null); setAbierto(c.id);
+    setAviso(envs.length ? '' : 'Guardado sin envíos asignados: no se puede comparar ni descontar de la previsión hasta que marques qué envíos cubre.');
+  };
+  const editarCobro = c => { const sel = {}; (c.envios || []).forEach(x => { sel[String(x.id)] = true; }); setForm({ id: c.id, fecha: c.fecha, importe: String(c.importe).replace('.', ','), nota: c.nota || '', sel }); setAviso(''); };
+  const quitarCobro = c => { if (window.confirm('¿Quitar el cobro de Novaflex del ' + envDM(c.fecha) + ' por ' + money(c.importe) + '? Sus envíos vuelven a figurar como pendientes.')) { setCobros(p => p.filter(x => x.id !== c.id)); if (abierto === c.id) setAbierto(null); } };
+  const colorDif = d => Math.abs(d) < 1 ? { color: 'var(--lime)' } : { color: 'var(--red-glow)' };
+  const textoDif = d => Math.abs(d) < 1 ? 'coincide' : (d > 0 ? '+' : '−') + money(Math.abs(d));
+
   // Semanas de lunes a domingo, por fecha de entrega.
   const semanas = [];
   entregados.forEach(f => {
@@ -8136,7 +8203,8 @@ function CostosEnvioPanel() {
           h('td', { className: 'muted' }, f.fuente),
           h('td', { className: 'num' }, f.tarifa != null ? money(f.tarifa) : '—'),
           h('td', { className: 'num' }, f.total != null ? money(NOVAFLEX_EMPAQUETADO) : '—'),
-          h('td', { className: 'num' }, f.total != null ? h('strong', null, money(f.total)) : 'falta zona'))),
+          h('td', { className: 'num' }, f.total != null ? h('strong', null, money(f.total)) : 'falta zona',
+            cobroDe[String(f.e.envio_id)] && h('div', { className: 'muted', style: { fontSize: 11, fontWeight: 400 } }, 'cobrado el ' + envDM(cobroDe[String(f.e.envio_id)].fecha))))),
         h('tr', { key: 'sem' + s.lunes, className: 'env-subtotal' },
           h('td', { colSpan: 6 }, 'Semana del ' + envDM(s.lunes) + ' al ' + envDM(envSumar(s.lunes, 6)) + ' · ' + s.filas.length + ' envío(s)' + (faltan ? ' · ' + faltan + ' sin zona' : '')),
           h('td', { colSpan: 2 }, ''),
@@ -8199,6 +8267,79 @@ function CostosEnvioPanel() {
       kpi('A pagar a Novaflex', money(aPagar), sinZona.length ? sinZona.length + ' envío(s) sin zona: asignala abajo' : 'tarifa + empaquetado', sinZona.length ? 'red' : 'amber'),
       kpi('Acreditado por Mercado Libre', money(acreditado), aPagar > 0 ? 'recuperás el ' + pct(acreditado / aPagar * 100) : null, 'green'),
       kpi('Costo neto de envíos', money(neto), conZona ? 'promedio ' + money(Math.round(neto / Math.max(1, entregados.length))) + ' por envío' : null, 'blue')),
+    data && bloque('Cobros de Novaflex y previsión',
+      h('div', { className: 'kpi-row dash-kpis' },
+        kpi('Próximo cobro estimado', money(proximo), pendientes.length + ' envío(s) entregados sin cobro registrado' + (pendientes.some(f => f.total == null) ? ' (alguno sin zona)' : ''), pendientes.some(f => f.total == null) ? 'red' : 'amber'),
+        kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar', 'blue'),
+        kpi('Cobrado por Novaflex', money(totCobrado), cobros.length + ' cobro(s) registrado(s)' + (ultimoCobro ? ' · último ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
+        kpi('Diferencia con lo estimado', cobros.length ? textoDif(totCobrado - totEstimadoCobros) : '—', cobros.length ? 'cobrado ' + money(totCobrado) + ' contra estimado ' + money(totEstimadoCobros) : 'cargá el primer cobro abajo', !cobros.length || Math.abs(totCobrado - totEstimadoCobros) < 1 ? 'green' : 'red')),
+      h('p', { className: 'lineas-hint' }, 'Cada vez que Novaflex te cobra, cargá la fecha, el importe y marcá qué envíos cubre. El panel lo compara con lo que calcula (tarifa de la zona + empaquetado, sin IVA) y los envíos entregados que todavía no están en ningún cobro forman el próximo cobro estimado. Si un cobro no coincide, abrilo y revisá la zona de cada envío.'),
+      aviso && h('div', { className: 'data-note', style: { borderColor: 'var(--amber-glow)' } }, aviso),
+      !form && h('button', { type: 'button', className: 'add-btn', onClick: () => { setForm(formVacio()); setAviso(''); } }, '+ Cargar un cobro de Novaflex'),
+      form && h('div', { className: 'data-note' },
+        h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' } },
+          h('label', { className: 'env-desde' }, 'Fecha del cobro', h('input', { type: 'date', value: form.fecha, onChange: ev => setForm(fm => ({ ...fm, fecha: ev.target.value })) })),
+          h('label', { className: 'env-desde' }, 'Importe cobrado', h('input', { type: 'text', inputMode: 'decimal', placeholder: '21.300', value: form.importe, onChange: ev => setForm(fm => ({ ...fm, importe: ev.target.value })) })),
+          h('label', { className: 'env-desde', style: { flex: 1, minWidth: 180 } }, 'Nota (opcional)', h('input', { type: 'text', placeholder: 'N.º de liquidación, período…', value: form.nota, style: { width: '100%' }, onChange: ev => setForm(fm => ({ ...fm, nota: ev.target.value })) }))),
+        h('p', { className: 'lineas-hint', style: { marginTop: 10 } }, 'Marcá los envíos que cubre este cobro (los que ya están en otro cobro no aparecen):'),
+        elegibles.length === 0 ? h('div', { className: 'sub-empty' }, 'No hay envíos entregados libres en el rango "Desde". Si el cobro es de envíos más viejos, cambiá la fecha "Desde".') :
+        h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
+          h('thead', null, h('tr', null, ['', 'Entrega', 'Venta', 'Localidad', 'Zona', 'Estimado'].map((c, i) => h('th', { key: i }, c)))),
+          h('tbody', null, semanasForm.flatMap(sm => {
+            const todas = sm.filas.every(f => form.sel[String(f.e.envio_id)]);
+            return [
+              h('tr', { key: 'fs' + sm.lunes, className: 'env-subtotal' },
+                h('td', null, h('input', { type: 'checkbox', checked: todas, onChange: () => marcar(sm.filas, !todas), title: 'Marcar o desmarcar toda la semana' })),
+                h('td', { colSpan: 4 }, 'Semana del ' + envDM(sm.lunes) + ' al ' + envDM(envSumar(sm.lunes, 6)) + ' · ' + sm.filas.length + ' envío(s)'),
+                h('td', { className: 'num' }, money(sm.filas.reduce((t, f) => t + (f.total || 0), 0)))),
+              ...sm.filas.map(f => h('tr', { key: 'f' + f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
+                h('td', null, h('input', { type: 'checkbox', checked: !!form.sel[String(f.e.envio_id)], onChange: () => marcar([f], !form.sel[String(f.e.envio_id)]) })),
+                h('td', null, envDM(f.e.dia_entrega)),
+                h('td', null, linkVenta(f.e)),
+                h('td', null, f.e.localidad || '—'),
+                h('td', null, f.zona || 'falta zona'),
+                h('td', { className: 'num' }, f.total != null ? money(f.total) : '—')))
+            ];
+          })))),
+        h('div', { style: { marginTop: 10, fontWeight: 700 } },
+          'Marcados: ' + elegidos.length + ' envío(s) · estimado ' + money(estimadoElegidos) +
+          (importeForm > 0 ? ' · cobrado ' + money(importeForm) + ' · ' : ''),
+          importeForm > 0 && h('span', { style: colorDif(importeForm - estimadoElegidos) }, 'diferencia ' + textoDif(importeForm - estimadoElegidos))),
+        h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
+          h('button', { type: 'button', className: 'add-btn', onClick: guardarCobro }, form.id ? 'Guardar cambios' : 'Guardar cobro'),
+          h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => { setForm(null); setAviso(''); } }, 'Cancelar'))),
+      cobrosOrd.length > 0 && h('div', { className: 'table-scroll', style: { marginTop: 12 } }, h('table', { className: 'env-tabla' },
+        h('thead', null, h('tr', null, ['Fecha', 'Cobrado', 'Envíos', 'Estimado del panel', 'Diferencia', 'Nota', ''].map((c, i) => h('th', { key: i }, c)))),
+        h('tbody', null, cobrosOrd.flatMap(c => {
+          const r = resumenCobro(c);
+          const filasC = (c.envios || []).map(x => ({ x, f: filaPorId[String(x.id)] }));
+          return [
+            h('tr', { key: c.id },
+              h('td', null, envDM(c.fecha) + '/' + String(c.fecha).slice(0, 4)),
+              h('td', { className: 'num' }, h('strong', null, money(c.importe))),
+              h('td', null, (c.envios || []).length ? (c.envios || []).length + ' envío(s)' : h('span', { style: { color: 'var(--red-glow)' } }, 'sin asignar')),
+              h('td', { className: 'num' }, money(r.estimado) + (r.sinZona ? ' (' + r.sinZona + ' sin zona)' : '')),
+              h('td', { className: 'num', style: colorDif(r.dif) }, (c.envios || []).length ? textoDif(r.dif) : '—'),
+              h('td', { className: 'muted' }, c.nota || ''),
+              h('td', { style: { whiteSpace: 'nowrap' } },
+                h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => setAbierto(a => a === c.id ? null : c.id) }, abierto === c.id ? 'Cerrar' : 'Ver'), ' ',
+                h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => editarCobro(c) }, 'Editar'), ' ',
+                h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => quitarCobro(c) }, 'Quitar'))),
+            abierto === c.id && h('tr', { key: c.id + 'd' }, h('td', { colSpan: 7 },
+              filasC.length === 0 ? h('div', { className: 'sub-empty' }, 'Este cobro no tiene envíos asignados: tocá Editar y marcalos.') :
+              h('table', { className: 'env-tabla' },
+                h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Localidad', 'CP', 'Zona', 'Tarifa', 'Empaquetado', 'Estimado'].map(t => h('th', { key: t }, t)))),
+                h('tbody', null, filasC.map(({ x, f }) => f ? h('tr', { key: x.id, className: f.total == null ? 'env-falta' : '' },
+                  h('td', null, envDM(f.e.dia_entrega)), h('td', null, linkVenta(f.e)), h('td', null, f.e.localidad || '—'),
+                  h('td', null, envCp(f.e.cp) || '—'), h('td', null, selZona(f)),
+                  h('td', { className: 'num' }, f.tarifa != null ? money(f.tarifa) : '—'),
+                  h('td', { className: 'num' }, f.total != null ? money(NOVAFLEX_EMPAQUETADO) : '—'),
+                  h('td', { className: 'num' }, f.total != null ? money(f.total) : '—'))
+                  : h('tr', { key: x.id }, h('td', null, envDM(x.entrega)), h('td', null, '#' + x.venta), h('td', { colSpan: 5, className: 'muted' }, 'fuera del rango "Desde": se usa lo estimado al cargarlo'), h('td', { className: 'num' }, x.estimado != null ? money(x.estimado) : '—'))))),
+              Math.abs(r.dif) >= 1 && h('p', { className: 'lineas-hint' }, 'Novaflex cobró ' + money(c.importe) + ' y el panel estima ' + money(r.estimado) + ' (' + textoDif(r.dif) + '). Revisá la zona de cada envío y si los envíos marcados son los que figuran en su liquidación; si la diferencia es de tarifa o de empaquetado, hay que actualizar la lista de precios.')))
+          ];
+        })))),
+    ),
     data && bloque('Lo que tenés que pagarle a Novaflex', entregados.length ? tablaPagar : h('div', { className: 'sub-empty' }, 'No hay envíos Flex entregados en el período.')),
     data && bloque('Lo que te acredita Mercado Libre', entregados.length ? tablaCredito : h('div', { className: 'sub-empty' }, 'Sin envíos entregados.'),
       h('p', { className: 'lineas-hint' }, 'Montos que informa Mercado Libre por cada envío: en ventas con envío gratis, la "Bonificación por envío" (hoy el 10% del valor de la zona); en ventas por debajo del umbral, lo que pagó el comprador por el envío, que ML te acredita. Tocá el número de venta para ver el detalle en Mercado Libre.')),
@@ -8322,6 +8463,7 @@ const CLAVES_RESPALDO = [
   'jopex_envios_cp_zonas',
   'jopex_envios_zona_manual',
   'jopex_envios_desde',
+  'jopex_novaflex_cobros',
   'jopex_familias_stock_cfg',
   'jopex_costos_efectivos'
 ];
