@@ -512,7 +512,7 @@ const MODULES = [{
 //   Investigación: + Calculadora rápida (misma cascada de landed cost)
 //   Costos:        + Precios Tienda Nube (sale del costo de Costos)
 //   Ads:           + Resultados por período (ex Dashboard > Publicidad)
-const GRUPO_DE_PANTALLA = { hoy: 'inicio', dashboard: 'inicio', envios: 'inicio', calculadora: 'investigacion', tiendanube: 'costos', ads_resultados: 'ads' };
+const GRUPO_DE_PANTALLA = { hoy: 'inicio', dashboard: 'inicio', envios: 'inicio', calculadora: 'investigacion', tiendanube: 'costos', ads_resultados: 'ads', prevision_flex: 'stock' };
 const grupoDe = pantalla => GRUPO_DE_PANTALLA[pantalla] || pantalla;
 // Al tocar el título de un grupo, la pantalla que se abre.
 const PANTALLA_INICIAL_DE = { inicio: 'hoy' };
@@ -535,6 +535,7 @@ const MODULE_DESC = {
   stock: 'Modelo Min-Max con cobertura: D, L, SS, Mínimo y Máximo calculados de tu historial real de ventas y envíos. Alerta cuando el Total Disponible cae debajo del Mínimo.',
   tiendanube: 'Precio sugerido y margen real por producto en tu tienda Tiendanube, según la pasarela de pago (Pago Nube o Mercado Pago). El costo del producto sale de Costos.',
   envios: 'Control de lo que cobra la mensajería Flex (Novaflex): cada envío entregado con su zona, tarifa y empaquetado, agrupado por semana para cotejar sus liquidaciones. Debajo, lo que te acredita Mercado Libre por esos envíos.',
+  prevision_flex: 'Lo que le tenés que pagar a Novaflex según el panel (tarifa por zona + empaquetado de cada envío Flex entregado), menos lo que ya liquidó. Cada liquidación que cargás se descuenta del saldo y se controla renglón por renglón.',
   calculadora: 'Del costo al precio de venta, o del precio de Mercado Libre al costo máximo que podés pagar. Sirve para productos importados o comprados en Argentina. No se manda a ningún otro módulo.'
 };
 
@@ -8047,8 +8048,9 @@ function envImporte(v) {
 }
 const envHoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
 
-function CostosEnvioPanel() {
+function CostosEnvioPanel(props) {
   const h = React.createElement;
+  const prev = !!(props && props.modo === 'prevision');
   const [desde, setDesde] = React.useState(() => envLeer('jopex_envios_desde', '2026-11-03'));
   const [data, setData] = React.useState(enviosCache);
   const [cargando, setCargando] = React.useState(false);
@@ -8330,7 +8332,7 @@ function CostosEnvioPanel() {
   };
 
   return h('div', { className: 'module-panel hoy-panel' },
-    h('div', { className: 'module-header' }, h('h1', null, 'Costos de envío'), h('p', null, MODULE_DESC.envios)),
+    h('div', { className: 'module-header' }, h('h1', null, prev ? 'Previsión Flex' : 'Costos de envío'), h('p', null, prev ? MODULE_DESC.prevision_flex : MODULE_DESC.envios)),
     h('div', { className: 'hoy-barra' },
       h('div', { className: 'env-desde' }, h('label', null, 'Desde ', h('input', { type: 'date', value: desde, onChange: ev => ev.target.value && setDesde(ev.target.value) }))),
       h('div', { className: 'dash-acciones' },
@@ -8339,13 +8341,27 @@ function CostosEnvioPanel() {
     error && h('div', { className: 'competencia-error' }, error),
     h('div', { className: 'data-note' }, 'Tarifas Novaflex (sin IVA) desde el 07/12/2026: ' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS[z])).join(' · ') + ' · + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) + ' por envío. Las ventas anteriores al 07/12 usan la lista previa (' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS_HIST[1].tarifas[z])).join(' · ') + '). Se cuentan los envíos entregados, agrupados por semana (lunes a domingo) según la fecha de entrega.'),
     !data && !error && h('div', { className: 'sub-empty' }, cargando ? 'Trayendo tus envíos Flex de Mercado Libre…' : 'Sin datos todavía.'),
-    data && h('div', { className: 'kpi-row dash-kpis' },
+    data && prev && h('div', { className: 'kpi-row dash-kpis' },
+      kpi('Costo Flex según el panel', money(aPagar), entregados.length + ' envío(s) entregado(s) desde el ' + envDM(desde) + ': tarifa por zona + empaquetado', sinZona.length ? 'red' : 'blue'),
+      kpi('Liquidado por Novaflex', money(totCobrado), cobros.length + ' liquidación(es) cargada(s)' + (ultimoCobro ? ' · última ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
+      kpi('Saldo a pagar (previsión)', money(proximo), 'envíos ' + money(proxTarifa) + ' + empaquetado ' + money(proxEmpaq) + ' · ' + pend.length + ' pedido(s) sin liquidar' + (pendSinZona ? ' · ' + pendSinZona + ' sin zona' : ''), pendSinZona ? 'red' : 'amber'),
+      kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar: se suman al entregarse', 'blue')),
+    data && prev && bloque('Protocolo de control de cada liquidación',
+      h('ol', { className: 'lineas-hint', style: { paddingLeft: 20, margin: 0 } },
+        h('li', null, 'Tocá Actualizar: el panel trae de Mercado Libre todas las ventas Flex desde el ' + envDM(desde) + ' (Novaflex hace todas las entregas Flex).'),
+        h('li', null, 'Revisá que ningún envío diga "falta zona". La zona sale del mapa de Novaflex (CABA, Cordón 1, 2 y 3) por código postal y localidad; La Matanza se divide por localidad (norte Cordón 1, sur Cordón 2).'),
+        h('li', null, 'Al llegar la liquidación: "+ Cargar un cobro de Novaflex" y copiá cada renglón del reporte (envío o empaquetado, período, cantidad, detalle de zonas e importe).'),
+        h('li', null, 'Tocá "Marcar según los renglones" y guardá. El panel marca los pedidos de cada período por fecha de entrega.'),
+        h('li', null, 'Leé el control de cada renglón: si Novaflex cobró más pedidos o más importe que el panel, es un cobro de más; si cobró menos, el resto queda pendiente (va a venir en otra liquidación). Si una zona no coincide con el mapa, pedí el número de envío en el portal de Novaflex.'),
+        h('li', null, 'Lo que todavía no liquidó de cada envío entregado queda en el Saldo a pagar. Las tarifas se toman por fecha de VENTA (lista nueva desde el 07/12/2026).'))),
+    data && !prev && h('div', { className: 'kpi-row dash-kpis' },
       kpi('Envíos Flex entregados', String(entregados.length), otros.length ? otros.length + ' más en curso o cancelados' : 'desde el ' + envDM(desde), 'blue'),
       kpi('A pagar a Novaflex', money(aPagar), sinZona.length ? sinZona.length + ' envío(s) sin zona: asignala abajo' : 'tarifa + empaquetado', sinZona.length ? 'red' : 'amber'),
       kpi('Acreditado por Mercado Libre', money(acreditado), aPagar > 0 ? 'recuperás el ' + pct(acreditado / aPagar * 100) : null, 'green'),
       kpi('Costo neto de envíos', money(neto), conZona ? 'promedio ' + money(Math.round(neto / Math.max(1, entregados.length))) + ' por envío' : null, 'blue')),
-    data && bloque('Cobros de Novaflex y previsión',
-      h('div', { className: 'kpi-row dash-kpis' },
+    data && !prev && h('div', { className: 'data-note' }, 'Las liquidaciones de Novaflex, el saldo a pagar y el control de cada cobro están en Stock → Previsión Flex.'),
+    data && prev && bloque('Liquidaciones de Novaflex',
+      false && h('div', { className: 'kpi-row dash-kpis' },
         kpi('Próximo cobro estimado', money(proximo), 'envíos ' + money(proxTarifa) + ' + empaquetado ' + money(proxEmpaq) + ' · ' + pend.length + ' pedido(s)' + (pendSinZona ? ' · ' + pendSinZona + ' sin zona' : ''), pendSinZona ? 'red' : 'amber'),
         kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar', 'blue'),
         kpi('Cobrado por Novaflex', money(totCobrado), cobros.length + ' cobro(s) registrado(s)' + (ultimoCobro ? ' · último ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
@@ -8456,10 +8472,10 @@ function CostosEnvioPanel() {
         })))),
     ),
     data && bloque('Lo que tenés que pagarle a Novaflex', entregados.length ? tablaPagar : h('div', { className: 'sub-empty' }, 'No hay envíos Flex entregados en el período.')),
-    data && bloque('Lo que te acredita Mercado Libre', entregados.length ? tablaCredito : h('div', { className: 'sub-empty' }, 'Sin envíos entregados.'),
+    data && !prev && bloque('Lo que te acredita Mercado Libre', entregados.length ? tablaCredito : h('div', { className: 'sub-empty' }, 'Sin envíos entregados.'),
       h('p', { className: 'lineas-hint' }, 'Montos que informa Mercado Libre por cada envío: en ventas con envío gratis, la "Bonificación por envío" (hoy el 10% del valor de la zona); en ventas por debajo del umbral, lo que pagó el comprador por el envío, que ML te acredita. Tocá el número de venta para ver el detalle en Mercado Libre.')),
     data && otros.length > 0 && bloque('En curso, no entregados o cancelados (todavía no se suman)', tablaOtros),
-    data && h('section', { className: 'hoy-bloque' },
+    data && !prev && h('section', { className: 'hoy-bloque' },
       h('div', { className: 'hoy-bloque-head', style: { cursor: 'pointer' }, onClick: () => setVerTabla(v => !v) },
         h('h2', null, (verTabla ? '▾ ' : '▸ ') + 'Tabla de códigos postales (' + cpLista.length + ')')),
       verTabla && h('div', null,
@@ -8546,6 +8562,7 @@ function ModulePanel({
   });
   if (moduleId === 'calculadora') return /*#__PURE__*/React.createElement(CalculadoraRapidaPanel, null);
   if (moduleId === 'envios') return /*#__PURE__*/React.createElement(CostosEnvioPanel, null);
+  if (moduleId === 'prevision_flex') return /*#__PURE__*/React.createElement(CostosEnvioPanel, { modo: 'prevision' });
   return /*#__PURE__*/React.createElement(GenericModulePanel, {
     moduleId: moduleId
   });
@@ -9041,7 +9058,7 @@ function JopexPanel() {
       { key: '__tn', especial: true, label: 'Precios Tienda Nube', activo: active === 'tiendanube', onClick: () => irPantalla('tiendanube') },
       ...lista('costos', subCostos)
     ];
-    if (g === 'stock') return lista('stock', subStock);
+    if (g === 'stock') { const l = lista('stock', subStock); return [l[0], { key: '__prevflex', especial: true, label: 'Previsión Flex', activo: active === 'prevision_flex', onClick: () => irPantalla('prevision_flex') }, ...l.slice(1)]; }
     if (g === 'ads') return [
       { key: '__res', especial: true, label: 'Resultados por período', activo: active === 'ads_resultados', onClick: () => irPantalla('ads_resultados') },
       ...lista('ads', subAds)
