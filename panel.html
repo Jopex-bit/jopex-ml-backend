@@ -541,11 +541,11 @@ const MODULE_DESC = {
 // ---------- Evolución: replica la cascada real de la hoja FLUJO del usuario ----------
 // Subtotal        = Ventas + Cargos Meli + Costo x financiar + Bonificación Envío + Costo Envío
 //                    − Costos FULL − Otros Costos
-// Utilidad Bruta   = Subtotal − Costo de Mercadería − Envíos Full
+// Utilidad Bruta   = Subtotal − Costo de Mercadería − Envíos Full − Envíos Flex
 // Resultado Neto   = Utilidad Bruta − Ads − Nubimetrics
 // Ventas, Bonificación Envío se cargan positivos. Cargos Meli, Costo x financiar y Costo
 // Envío se cargan tal como los ves en tu hoja (ya negativos). Costos FULL, Otros Costos,
-// Costo de Mercadería, Envíos Full, Ads y Nubimetrics se cargan positivos — el panel los resta solo.
+// Costo de Mercadería, Envíos Full, Envíos Flex, Ads y Nubimetrics se cargan positivos — el panel los resta solo.
 const EVOLUCION_MESES = ['Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
 const EVOLUCION_CAMPOS = [{
   key: 'ventas',
@@ -584,6 +584,9 @@ const EVOLUCION_CAMPOS_2 = [{
 }, {
   key: 'enviosFull',
   label: 'Envíos Full'
+}, {
+  key: 'enviosFlex',
+  label: 'Envíos Flex'
 }];
 const EVOLUCION_CAMPOS_3 = [{
   key: 'ads',
@@ -605,6 +608,7 @@ const evolucionMesVacio = () => ({
   anulaciones: '',
   costoMercaderia: '',
   enviosFull: '',
+  enviosFlex: '',
   ads: '',
   nubimetrics: ''
 });
@@ -681,7 +685,7 @@ const EVOLUCION_GUIA_REGLAS = [
   'Bajá TODOS los reportes con el rango exacto del 7 al 6. ML agrega un día de más al final (el 7): ese día es del período siguiente, ignoralo.',
   'Un período recién se puede cargar completo desde el día 7, cuando ML emite la factura. Hasta el 6 figura "En curso" y no entra en los indicadores.',
   'El PDF "Análisis de Facturación" es un resumen ya neteado: sirve para leer, no para cargar. Cargá desde los Excel/CSV y controlá contra la captura de la factura.',
-  'Signos: Ventas, Costos FULL, Otros costos, Mantenimiento, Impuestos, Anulaciones, Costo de mercadería, Envíos Full, Ads y Nubimetrics se cargan en POSITIVO. Cargos Meli y Costo envío se cargan en NEGATIVO. Costo x financiar y Bonificación envío quedan vacíos (ya están incluidos en los dos anteriores).'
+  'Signos: Ventas, Costos FULL, Otros costos, Mantenimiento, Impuestos, Anulaciones, Costo de mercadería, Envíos Full, Envíos Flex, Ads y Nubimetrics se cargan en POSITIVO. Cargos Meli y Costo envío se cargan en NEGATIVO. Costo x financiar y Bonificación envío quedan vacíos (ya están incluidos en los dos anteriores).'
 ];
 const EVOLUCION_GUIA_CAMPOS = [
   { campo: 'Ventas', signo: '+', fuente: 'Ventas brutas del Reporte de evolución del negocio (Métricas de negocio), del 7 al 6, MENOS las ventas anuladas.', nota: 'Solo Mercado Libre. Ese reporte dice 0 canceladas aunque haya anulaciones: las ventas anuladas se detectan en el Reporte de Facturación de ML (cargos con estado "Anulado en factura" o "Anulado en nota de crédito") sumando "Total de la venta" de cada una. Control: el bruto debe coincidir con la suma de "Total de la venta" de las ventas con cargo por vender.' },
@@ -694,6 +698,7 @@ const EVOLUCION_GUIA_CAMPOS = [
   { campo: 'Anulaciones de cargos', signo: '+', fuente: 'Suma de dos partes. (1) Anulaciones dentro de la factura: filas "Anulación del cargo..." (negativas) del Reporte de Facturación de ML, incluidas las de publicidad; en la factura: "Anulaciones de cargos". (2) Notas de crédito del período: factura, "Cobros automáticos y pagos" > "Anulaciones de cargos en nota de crédito".', nota: 'Se carga en positivo porque reduce el costo. Control de las notas de crédito: el importe tiene que coincidir en tres lugares: cargos "Anulado en nota de crédito" del Excel, Reporte de Notas de crédito y Reporte de Pagos. Ojo: el reporte de notas de crédito se nombra por el mes en que se EMITIÓ la nota, no por el de la venta: usá el que coincida con la factura.' },
   { campo: 'Costo de mercadería', signo: '+', fuente: 'No sale de ningún reporte de ML. Es el costo de las unidades vendidas: unidades vendidas netas de anuladas × costo unitario (módulo Costos).', nota: 'Las ventas anuladas vuelven al stock, así que sus unidades no deberían contar. Pendiente: definir cómo se calcula cada mes.' },
   { campo: 'Envíos Full', signo: '+', fuente: 'No sale de ML. Es lo que pagás por despachar mercadería a FULL (Andreani): facturas o comprobantes de Andreani del período.', nota: 'No confundir con "Costos FULL", que es el almacenamiento que cobra ML.' },
+  { campo: 'Envíos Flex', signo: '+', fuente: 'No sale de ML. Es lo que le pagás a la mensajería Flex (Novaflex, sin IVA) por los envíos de las ventas del período: módulo Costos de envío del panel (tarifa de la zona + empaquetado), controlado contra lo que cobra Novaflex.', nota: 'La bonificación que ML acredita por envíos Flex no se resta acá.' },
   { campo: 'Ads', signo: '+', fuente: 'Reporte de Facturación de ML: "Cargo por campaña de publicidad de Product Ads" (bruto). Es lo mismo que el pago del Reporte de Pagos y facturas y que "Cargos por publicidad" de la factura.', nota: 'Control: el pago voluntario del período es igual a Ads − anulaciones de publicidad (+ Full, si lo cobraron en el mismo pago). Las anulaciones de Ads van en Anulaciones de cargos.' },
   { campo: 'Nubimetrics', signo: '+', fuente: 'Suscripción mensual a Nubimetrics (hoy $101.035). Comprobante de Nubimetrics.', nota: 'No viene de ML.' }
 ];
@@ -729,7 +734,7 @@ function calcularEvolucionMes(m) {
   const tieneAlgo = EVOLUCION_CAMPOS.concat(EVOLUCION_CAMPOS_2, EVOLUCION_CAMPOS_3).some(c => m[c.key] !== '' && m[c.key] != null);
   if (!tieneAlgo) return null;
   const subtotal = num(m.ventas) + num(m.cargosMeli) + num(m.costoFinanciar) + num(m.bonifEnvio) + num(m.costoEnvio) - num(m.costosFull) - num(m.otrosCostos) - num(m.mantenimientoPagina) - num(m.impuestos) + num(m.anulaciones);
-  const utilidadBruta = subtotal - num(m.costoMercaderia) - num(m.enviosFull);
+  const utilidadBruta = subtotal - num(m.costoMercaderia) - num(m.enviosFull) - num(m.enviosFlex);
   const resultadoNeto = utilidadBruta - num(m.ads) - num(m.nubimetrics);
   return {
     subtotal,
@@ -817,7 +822,7 @@ function EvolucionPanel() {
     className: "module-header"
   }, /*#__PURE__*/React.createElement("h1", null, "Evolución"), /*#__PURE__*/React.createElement("p", null, MODULE_DESC.evolucion)), /*#__PURE__*/React.createElement("div", {
     className: "data-note"
-  }, "Cada columna es un período de facturación de Mercado Libre (del 7 al 6 del mes siguiente). Al final de la página está la guía de carga: de dónde sale cada dato. Subtotal resta Costos FULL, Otros Costos, Mantenimiento Página MELI e Impuestos, y suma las Anulaciones de cargos (cargalas en positivo); Utilidad Bruta resta Costo de Mercadería y Envíos Full; Resultado Neto resta Ads y Nubimetrics."), /*#__PURE__*/React.createElement("div", {
+  }, "Cada columna es un período de facturación de Mercado Libre (del 7 al 6 del mes siguiente). Al final de la página está la guía de carga: de dónde sale cada dato. Subtotal resta Costos FULL, Otros Costos, Mantenimiento Página MELI e Impuestos, y suma las Anulaciones de cargos (cargalas en positivo); Utilidad Bruta resta Costo de Mercadería, Envíos Full y Envíos Flex; Resultado Neto resta Ads y Nubimetrics."), /*#__PURE__*/React.createElement("div", {
     className: "kpi-row"
   }, /*#__PURE__*/React.createElement("div", {
     className: `kpi-card ${resultadoAcumulado >= 0 ? 'kpi-green' : 'kpi-red'}`
