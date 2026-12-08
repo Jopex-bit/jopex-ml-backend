@@ -8057,9 +8057,9 @@ function CostosEnvioPanel() {
   const [manual, setManual] = React.useState(() => envLeer('jopex_envios_zona_manual', {}));
   const [verTabla, setVerTabla] = React.useState(false);
   const [pegado, setPegado] = React.useState('');
-  // Cobros reales de Novaflex: [{ id, fecha, importe, nota, envios: [{ id, entrega, venta, estimado }] }]
+  // Cobros reales de Novaflex (renglones del reporte + qué se cobró de cada pedido): ver más abajo.
   const [cobros, setCobros] = React.useState(() => envLeer('jopex_novaflex_cobros', []));
-  const formVacio = () => ({ id: null, fecha: envHoy(), importe: '', nota: '', sel: {} });
+  const formVacio = () => ({ id: null, fecha: envHoy(), importe: '', nota: '', sel: {}, renglones: [{ concepto: 'envio', desde: '', hasta: '', cantidad: '', detalle: '', importe: '' }] });
   const [form, setForm] = React.useState(null);
   const [abierto, setAbierto] = React.useState(null);
   const [aviso, setAviso] = React.useState('');
@@ -8116,32 +8116,67 @@ function CostosEnvioPanel() {
   const conZona = entregados.filter(f => f.total != null).length;
 
   // ---- Cobros de Novaflex contra lo estimado, y previsión del próximo cobro ----
+  // Novaflex cobra por separado el ENVÍO (tarifa de la zona) y el EMPAQUETADO, y no siempre en la
+  // misma liquidación. Cada cobro guarda los renglones de su reporte y, por envío, qué le cobró:
+  // { id, fecha, importe, nota, renglones: [{ concepto: 'envio'|'empaq', desde, hasta, cantidad, detalle, importe }],
+  //   envios: [{ id, entrega, venta, tarifa: bool, empaq: bool, estTarifa, estEmpaq }] }
   const filaPorId = {};
   filas.forEach(f => { filaPorId[String(f.e.envio_id)] = f; });
-  const cobroDe = {};
-  cobros.forEach(c => (c.envios || []).forEach(x => { cobroDe[String(x.id)] = c; }));
-  const estimadoEnvio = x => { const f = filaPorId[String(x.id)]; return f ? f.total : (x.estimado != null ? x.estimado : null); };
+  const tieneT = x => x.tarifa !== false, tieneE = x => x.empaq !== false; // cobros viejos: los dos
+  const cobroT = {}, cobroE = {};
+  cobros.forEach(c => (c.envios || []).forEach(x => { if (tieneT(x)) cobroT[String(x.id)] = c; if (tieneE(x)) cobroE[String(x.id)] = c; }));
+  const estT = x => { const f = filaPorId[String(x.id)]; return f ? f.tarifa : (x.estTarifa != null ? x.estTarifa : null); };
+  const estE = x => { const f = filaPorId[String(x.id)]; return f ? (f.total != null ? NOVAFLEX_EMPAQUETADO : null) : (x.estEmpaq != null ? x.estEmpaq : NOVAFLEX_EMPAQUETADO); };
+  const estimadoItem = x => (tieneT(x) ? (estT(x) || 0) : 0) + (tieneE(x) ? (estE(x) || 0) : 0);
+  const fechaItem = x => { const f = filaPorId[String(x.id)]; return (f && (f.e.dia_entrega || f.e.dia_venta)) || x.entrega || ''; };
+  const enRango = (iso, r) => !!iso && (!r.desde || iso >= r.desde) && (!r.hasta || iso <= r.hasta);
+  // Control de cada renglón del reporte: cuántos envíos marcados caen en su período y cuánto estima el panel.
+  const controlRenglon = (r, items) => {
+    const enR = items.filter(x => (r.concepto === 'envio' ? tieneT(x) : tieneE(x)) && enRango(fechaItem(x), r));
+    const est = enR.reduce((t, x) => t + ((r.concepto === 'envio' ? estT(x) : estE(x)) || 0), 0);
+    const cant = Number(r.cantidad) || 0, imp = envImporte(r.importe);
+    return { marcados: enR.length, estimado: est, okCant: enR.length === cant, okImp: isFinite(imp) && Math.abs(imp - est) < 1, importe: imp };
+  };
   const resumenCobro = c => {
     const lista = c.envios || [];
-    const estimado = lista.reduce((t, x) => t + (estimadoEnvio(x) || 0), 0);
-    const sinZona = lista.filter(x => estimadoEnvio(x) == null).length;
-    const fuera = lista.filter(x => !filaPorId[String(x.id)]).length;
-    return { estimado, sinZona, fuera, dif: Number(c.importe) - estimado };
+    const estimado = lista.reduce((t, x) => t + estimadoItem(x), 0);
+    const sinZona = lista.filter(x => tieneT(x) && estT(x) == null).length;
+    const renglones = c.renglones || [];
+    const sumaRenglones = renglones.reduce((t, r) => t + (envImporte(r.importe) || 0), 0);
+    const controles = renglones.map(r => controlRenglon(r, lista));
+    return { estimado, sinZona, dif: Number(c.importe) - estimado, sumaRenglones, controles, renglonesOk: controles.every(k => k.okCant && k.okImp) };
   };
   const cobrosOrd = cobros.slice().sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
   const totCobrado = cobros.reduce((t, c) => t + (Number(c.importe) || 0), 0);
   const totEstimadoCobros = cobros.reduce((t, c) => t + resumenCobro(c).estimado, 0);
-  const pendientes = entregados.filter(f => !cobroDe[String(f.e.envio_id)]);
-  const proximo = pendientes.reduce((t, f) => t + (f.total || 0), 0);
+  // Previsión: de cada envío entregado, lo que todavía no cobró Novaflex (envío, empaquetado o los dos).
+  const pend = entregados.map(f => {
+    const sid = String(f.e.envio_id);
+    const t = cobroT[sid] ? 0 : (f.tarifa != null ? f.tarifa : null);
+    const e = cobroE[sid] ? 0 : (f.total != null ? NOVAFLEX_EMPAQUETADO : null);
+    return { f, t, e, falta: (!cobroT[sid] && f.tarifa == null) };
+  }).filter(p => p.t !== 0 || p.e !== 0);
+  const proxTarifa = pend.reduce((t, p) => t + (p.t || 0), 0);
+  const proxEmpaq = pend.reduce((t, p) => t + (p.e || 0), 0);
+  const proximo = proxTarifa + proxEmpaq;
+  const pendSinZona = pend.filter(p => p.falta).length;
   const enCamino = otros.filter(f => ['shipped', 'ready_to_ship', 'handling'].includes(f.e.estado));
   const enCaminoMonto = enCamino.reduce((t, f) => t + (f.total || 0), 0);
   const ultimoCobro = cobrosOrd[0];
 
-  // Formulario: envíos entregados que no están en otro cobro (al editar, también los del propio cobro).
-  const elegibles = form ? entregados.filter(f => { const c = cobroDe[String(f.e.envio_id)]; return !c || c.id === form.id; }) : [];
-  const elegidos = form ? elegibles.filter(f => form.sel[String(f.e.envio_id)]) : [];
-  const estimadoElegidos = elegidos.reduce((t, f) => t + (f.total || 0), 0);
-  const importeForm = form ? envImporte(form.importe) : NaN;
+  // Formulario: envíos entregados con algo sin cobrar en OTRO cobro (al editar, también los del propio).
+  const libreT = f => { const c = cobroT[String(f.e.envio_id)]; return !c || (form && c.id === form.id); };
+  const libreE = f => { const c = cobroE[String(f.e.envio_id)]; return !c || (form && c.id === form.id); };
+  const elegibles = form ? entregados.filter(f => libreT(f) || libreE(f)) : [];
+  const selDe = f => (form && form.sel[String(f.e.envio_id)]) || {};
+  const itemsForm = form ? elegibles.filter(f => selDe(f).t || selDe(f).e).map(f => ({
+    id: String(f.e.envio_id), entrega: f.e.dia_entrega || null, venta: String(f.e.pack || f.e.ordenes[0]),
+    tarifa: !!selDe(f).t, empaq: !!selDe(f).e, estTarifa: f.tarifa, estEmpaq: f.total != null ? NOVAFLEX_EMPAQUETADO : null
+  })) : [];
+  const estimadoForm = itemsForm.reduce((t, x) => t + estimadoItem(x), 0);
+  const renglonesForm = form ? form.renglones : [];
+  const sumaRenglonesForm = renglonesForm.reduce((t, r) => t + (envImporte(r.importe) || 0), 0);
+  const importeForm = form ? (String(form.importe).trim() ? envImporte(form.importe) : (sumaRenglonesForm > 0 ? sumaRenglonesForm : NaN)) : NaN;
   const semanasForm = [];
   elegibles.forEach(f => {
     const l = envLunes(f.e.dia_entrega || f.e.dia_venta);
@@ -8150,22 +8185,64 @@ function CostosEnvioPanel() {
     sm.filas.push(f);
   });
   semanasForm.sort((a, b) => a.lunes.localeCompare(b.lunes));
-  const marcar = (lista, valor) => setForm(fm => { const sel = { ...fm.sel }; lista.forEach(f => { if (valor) sel[String(f.e.envio_id)] = true; else delete sel[String(f.e.envio_id)]; }); return { ...fm, sel }; });
+  const marcar = (lista, campo, valor) => setForm(fm => {
+    const sel = { ...fm.sel };
+    lista.forEach(f => {
+      const sid = String(f.e.envio_id);
+      if ((campo === 't' && !libreT(f)) || (campo === 'e' && !libreE(f))) return;
+      const s = { ...(sel[sid] || {}) }; s[campo] = valor;
+      if (!s.t && !s.e) delete sel[sid]; else sel[sid] = s;
+    });
+    return { ...fm, sel };
+  });
+  // Marca sola los envíos según los períodos de los renglones (por fecha de entrega).
+  const marcarSegunRenglones = () => {
+    let sel = { ...form.sel };
+    elegibles.forEach(f => { const sid = String(f.e.envio_id); delete sel[sid]; });
+    renglonesForm.forEach(r => {
+      if (!r.desde && !r.hasta) return;
+      elegibles.forEach(f => {
+        const sid = String(f.e.envio_id);
+        if (!enRango(f.e.dia_entrega || f.e.dia_venta, r)) return;
+        if (r.concepto === 'envio' && !libreT(f)) return;
+        if (r.concepto === 'empaq' && !libreE(f)) return;
+        sel[sid] = { ...(sel[sid] || {}), [r.concepto === 'envio' ? 't' : 'e']: true };
+      });
+    });
+    setForm(fm => ({ ...fm, sel }));
+  };
+  const renglonVacio = () => ({ concepto: 'envio', desde: '', hasta: '', cantidad: '', detalle: '', importe: '' });
+  const setRenglon = (i, campo, v) => setForm(fm => ({ ...fm, renglones: fm.renglones.map((r, j) => j === i ? { ...r, [campo]: v } : r) }));
   const guardarCobro = () => {
     if (!form.fecha) { setAviso('Falta la fecha del cobro.'); return; }
-    if (!(importeForm > 0)) { setAviso('Escribí el importe que cobró Novaflex (por ejemplo 21.300).'); return; }
-    const envs = elegidos.map(f => ({ id: String(f.e.envio_id), entrega: f.e.dia_entrega || null, venta: String(f.e.pack || f.e.ordenes[0]), estimado: f.total }));
+    if (!(importeForm > 0)) { setAviso('Escribí el importe que cobró Novaflex (por ejemplo 21.300) o cargá los renglones del reporte.'); return; }
+    const renglones = renglonesForm.filter(r => String(r.importe).trim() || r.desde || r.hasta || String(r.cantidad).trim())
+      .map(r => ({ ...r, cantidad: Number(r.cantidad) || 0, importe: envImporte(r.importe) || 0 }));
     // Al editar, se conservan los envíos del cobro que ya no aparecen en la lista (fuera del rango "Desde").
     const previos = form.id ? ((cobros.find(c => c.id === form.id) || {}).envios || []).filter(x => !filaPorId[String(x.id)]) : [];
-    const c = { id: form.id || ('nf' + Date.now()), fecha: form.fecha, importe: importeForm, nota: form.nota.trim(), envios: previos.concat(envs) };
+    const c = { id: form.id || ('nf' + Date.now()), fecha: form.fecha, importe: importeForm, nota: form.nota.trim(), renglones, envios: previos.concat(itemsForm) };
     setCobros(p => form.id ? p.map(x => x.id === form.id ? c : x) : p.concat([c]));
     setForm(null); setAbierto(c.id);
-    setAviso(envs.length ? '' : 'Guardado sin envíos asignados: no se puede comparar ni descontar de la previsión hasta que marques qué envíos cubre.');
+    setAviso(itemsForm.length ? '' : 'Guardado sin envíos marcados: no se puede comparar ni descontar de la previsión hasta que marques qué envíos cubre.');
   };
-  const editarCobro = c => { const sel = {}; (c.envios || []).forEach(x => { sel[String(x.id)] = true; }); setForm({ id: c.id, fecha: c.fecha, importe: String(c.importe).replace('.', ','), nota: c.nota || '', sel }); setAviso(''); };
+  const editarCobro = c => {
+    const sel = {};
+    (c.envios || []).forEach(x => { sel[String(x.id)] = { t: tieneT(x), e: tieneE(x) }; });
+    setForm({ id: c.id, fecha: c.fecha, importe: String(c.importe).replace('.', ','), nota: c.nota || '', sel,
+      renglones: (c.renglones || []).map(r => ({ ...r, cantidad: String(r.cantidad), importe: String(r.importe).replace('.', ',') })) });
+    setAviso('');
+  };
   const quitarCobro = c => { if (window.confirm('¿Quitar el cobro de Novaflex del ' + envDM(c.fecha) + ' por ' + money(c.importe) + '? Sus envíos vuelven a figurar como pendientes.')) { setCobros(p => p.filter(x => x.id !== c.id)); if (abierto === c.id) setAbierto(null); } };
   const colorDif = d => Math.abs(d) < 1 ? { color: 'var(--lime)' } : { color: 'var(--red-glow)' };
   const textoDif = d => Math.abs(d) < 1 ? 'coincide' : (d > 0 ? '+' : '−') + money(Math.abs(d));
+  const CONCEPTOS = { envio: 'Envíos (tarifa)', empaq: 'Empaquetado' };
+  const rangoTxt = r => (r.desde ? envDM(r.desde) : '…') + ' al ' + (r.hasta ? envDM(r.hasta) : '…');
+  const marcaCobro = f => {
+    const sid = String(f.e.envio_id), t = cobroT[sid], e = cobroE[sid];
+    if (!t && !e) return null;
+    const txt = t && e && t.id === e.id ? 'cobrado el ' + envDM(t.fecha) : [t && 'envío ' + envDM(t.fecha), e && 'empaq. ' + envDM(e.fecha)].filter(Boolean).join(' · ') + (t && e ? '' : ' · falta ' + (t ? 'empaq.' : 'envío'));
+    return h('div', { className: 'muted', style: { fontSize: 11, fontWeight: 400 } }, txt);
+  };
 
   // Semanas de lunes a domingo, por fecha de entrega.
   const semanas = [];
@@ -8204,7 +8281,7 @@ function CostosEnvioPanel() {
           h('td', { className: 'num' }, f.tarifa != null ? money(f.tarifa) : '—'),
           h('td', { className: 'num' }, f.total != null ? money(NOVAFLEX_EMPAQUETADO) : '—'),
           h('td', { className: 'num' }, f.total != null ? h('strong', null, money(f.total)) : 'falta zona',
-            cobroDe[String(f.e.envio_id)] && h('div', { className: 'muted', style: { fontSize: 11, fontWeight: 400 } }, 'cobrado el ' + envDM(cobroDe[String(f.e.envio_id)].fecha))))),
+            marcaCobro(f)))),
         h('tr', { key: 'sem' + s.lunes, className: 'env-subtotal' },
           h('td', { colSpan: 6 }, 'Semana del ' + envDM(s.lunes) + ' al ' + envDM(envSumar(s.lunes, 6)) + ' · ' + s.filas.length + ' envío(s)' + (faltan ? ' · ' + faltan + ' sin zona' : '')),
           h('td', { colSpan: 2 }, ''),
@@ -8269,74 +8346,112 @@ function CostosEnvioPanel() {
       kpi('Costo neto de envíos', money(neto), conZona ? 'promedio ' + money(Math.round(neto / Math.max(1, entregados.length))) + ' por envío' : null, 'blue')),
     data && bloque('Cobros de Novaflex y previsión',
       h('div', { className: 'kpi-row dash-kpis' },
-        kpi('Próximo cobro estimado', money(proximo), pendientes.length + ' envío(s) entregados sin cobro registrado' + (pendientes.some(f => f.total == null) ? ' (alguno sin zona)' : ''), pendientes.some(f => f.total == null) ? 'red' : 'amber'),
+        kpi('Próximo cobro estimado', money(proximo), 'envíos ' + money(proxTarifa) + ' + empaquetado ' + money(proxEmpaq) + ' · ' + pend.length + ' pedido(s)' + (pendSinZona ? ' · ' + pendSinZona + ' sin zona' : ''), pendSinZona ? 'red' : 'amber'),
         kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar', 'blue'),
         kpi('Cobrado por Novaflex', money(totCobrado), cobros.length + ' cobro(s) registrado(s)' + (ultimoCobro ? ' · último ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
         kpi('Diferencia con lo estimado', cobros.length ? textoDif(totCobrado - totEstimadoCobros) : '—', cobros.length ? 'cobrado ' + money(totCobrado) + ' contra estimado ' + money(totEstimadoCobros) : 'cargá el primer cobro abajo', !cobros.length || Math.abs(totCobrado - totEstimadoCobros) < 1 ? 'green' : 'red')),
-      h('p', { className: 'lineas-hint' }, 'Cada vez que Novaflex te cobra, cargá la fecha, el importe y marcá qué envíos cubre. El panel lo compara con lo que calcula (tarifa de la zona + empaquetado, sin IVA) y los envíos entregados que todavía no están en ningún cobro forman el próximo cobro estimado. Si un cobro no coincide, abrilo y revisá la zona de cada envío.'),
+      h('p', { className: 'lineas-hint' }, 'Novaflex cobra por separado el envío (tarifa de la zona) y el empaquetado, y no siempre en la misma liquidación. Por cada cobro cargá los renglones de su reporte (concepto, período, cantidad e importe) y tocá "Marcar según los renglones": el panel marca los pedidos de esos períodos y controla cada renglón. Lo que todavía no cobró de cada pedido entregado forma el próximo cobro estimado.'),
       aviso && h('div', { className: 'data-note', style: { borderColor: 'var(--amber-glow)' } }, aviso),
       !form && h('button', { type: 'button', className: 'add-btn', onClick: () => { setForm(formVacio()); setAviso(''); } }, '+ Cargar un cobro de Novaflex'),
       form && h('div', { className: 'data-note' },
         h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' } },
           h('label', { className: 'env-desde' }, 'Fecha del cobro', h('input', { type: 'date', value: form.fecha, onChange: ev => setForm(fm => ({ ...fm, fecha: ev.target.value })) })),
-          h('label', { className: 'env-desde' }, 'Importe cobrado', h('input', { type: 'text', inputMode: 'decimal', placeholder: '21.300', value: form.importe, onChange: ev => setForm(fm => ({ ...fm, importe: ev.target.value })) })),
-          h('label', { className: 'env-desde', style: { flex: 1, minWidth: 180 } }, 'Nota (opcional)', h('input', { type: 'text', placeholder: 'N.º de liquidación, período…', value: form.nota, style: { width: '100%' }, onChange: ev => setForm(fm => ({ ...fm, nota: ev.target.value })) }))),
-        h('p', { className: 'lineas-hint', style: { marginTop: 10 } }, 'Marcá los envíos que cubre este cobro (los que ya están en otro cobro no aparecen):'),
-        elegibles.length === 0 ? h('div', { className: 'sub-empty' }, 'No hay envíos entregados libres en el rango "Desde". Si el cobro es de envíos más viejos, cambiá la fecha "Desde".') :
+          h('label', { className: 'env-desde' }, 'Importe total', h('input', { type: 'text', inputMode: 'decimal', placeholder: sumaRenglonesForm > 0 ? money(sumaRenglonesForm) : '21.300', value: form.importe, onChange: ev => setForm(fm => ({ ...fm, importe: ev.target.value })) })),
+          h('label', { className: 'env-desde', style: { flex: 1, minWidth: 180 } }, 'Nota (opcional)', h('input', { type: 'text', placeholder: 'N.º de liquidación…', value: form.nota, style: { width: '100%' }, onChange: ev => setForm(fm => ({ ...fm, nota: ev.target.value })) }))),
+        h('p', { className: 'lineas-hint', style: { marginTop: 10 } }, 'Renglones del reporte de Novaflex (si dejás vacío el importe total, se usa la suma de los renglones):'),
         h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
-          h('thead', null, h('tr', null, ['', 'Entrega', 'Venta', 'Localidad', 'Zona', 'Estimado'].map((c, i) => h('th', { key: i }, c)))),
+          h('thead', null, h('tr', null, ['Concepto', 'Desde', 'Hasta', 'Cantidad', 'Detalle', 'Importe', 'Control', ''].map((c, i) => h('th', { key: i }, c)))),
+          h('tbody', null, renglonesForm.map((r, i) => {
+            const k = controlRenglon(r, itemsForm);
+            return h('tr', { key: 'r' + i },
+              h('td', null, h('select', { className: 'env-sel', value: r.concepto, onChange: ev => setRenglon(i, 'concepto', ev.target.value) }, h('option', { value: 'envio' }, CONCEPTOS.envio), h('option', { value: 'empaq' }, CONCEPTOS.empaq))),
+              h('td', { className: 'env-desde' }, h('input', { type: 'date', value: r.desde, onChange: ev => setRenglon(i, 'desde', ev.target.value) })),
+              h('td', { className: 'env-desde' }, h('input', { type: 'date', value: r.hasta, onChange: ev => setRenglon(i, 'hasta', ev.target.value) })),
+              h('td', { className: 'env-desde' }, h('input', { type: 'text', inputMode: 'numeric', style: { width: 50 }, value: r.cantidad, onChange: ev => setRenglon(i, 'cantidad', ev.target.value) })),
+              h('td', { className: 'env-desde' }, h('input', { type: 'text', placeholder: '1 zona 1 + 1 zona 2', value: r.detalle, onChange: ev => setRenglon(i, 'detalle', ev.target.value) })),
+              h('td', { className: 'env-desde' }, h('input', { type: 'text', inputMode: 'decimal', style: { width: 80 }, value: r.importe, onChange: ev => setRenglon(i, 'importe', ev.target.value) })),
+              h('td', { style: k.okCant && k.okImp ? { color: 'var(--lime)' } : { color: 'var(--red-glow)' } }, k.marcados + ' marcados · est. ' + money(k.estimado)),
+              h('td', null, h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => setForm(fm => ({ ...fm, renglones: fm.renglones.filter((x, j) => j !== i) })) }, 'Quitar')));
+          })))),
+        h('div', { style: { display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' } },
+          h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => setForm(fm => ({ ...fm, renglones: fm.renglones.concat([renglonVacio()]) })) }, '+ Renglón'),
+          renglonesForm.length > 0 && h('button', { type: 'button', className: 'add-btn', onClick: marcarSegunRenglones }, 'Marcar según los renglones')),
+        h('p', { className: 'lineas-hint', style: { marginTop: 10 } }, 'Pedidos entregados: marcá qué le cobró Novaflex a cada uno (lo ya cobrado en otro cobro aparece bloqueado):'),
+        elegibles.length === 0 ? h('div', { className: 'sub-empty' }, 'No hay envíos entregados pendientes en el rango "Desde". Si el cobro es de envíos más viejos, cambiá la fecha "Desde".') :
+        h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
+          h('thead', null, h('tr', null, ['Envío', 'Empaq.', 'Entrega', 'Venta', 'Localidad', 'Zona', 'Estimado'].map((c, i) => h('th', { key: i }, c)))),
           h('tbody', null, semanasForm.flatMap(sm => {
-            const todas = sm.filas.every(f => form.sel[String(f.e.envio_id)]);
+            const libresT = sm.filas.filter(libreT), libresE = sm.filas.filter(libreE);
+            const todasT = libresT.length > 0 && libresT.every(f => selDe(f).t), todasE = libresE.length > 0 && libresE.every(f => selDe(f).e);
             return [
               h('tr', { key: 'fs' + sm.lunes, className: 'env-subtotal' },
-                h('td', null, h('input', { type: 'checkbox', checked: todas, onChange: () => marcar(sm.filas, !todas), title: 'Marcar o desmarcar toda la semana' })),
-                h('td', { colSpan: 4 }, 'Semana del ' + envDM(sm.lunes) + ' al ' + envDM(envSumar(sm.lunes, 6)) + ' · ' + sm.filas.length + ' envío(s)'),
-                h('td', { className: 'num' }, money(sm.filas.reduce((t, f) => t + (f.total || 0), 0)))),
-              ...sm.filas.map(f => h('tr', { key: 'f' + f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
-                h('td', null, h('input', { type: 'checkbox', checked: !!form.sel[String(f.e.envio_id)], onChange: () => marcar([f], !form.sel[String(f.e.envio_id)]) })),
-                h('td', null, envDM(f.e.dia_entrega)),
-                h('td', null, linkVenta(f.e)),
-                h('td', null, f.e.localidad || '—'),
-                h('td', null, f.zona || 'falta zona'),
-                h('td', { className: 'num' }, f.total != null ? money(f.total) : '—')))
+                h('td', null, h('input', { type: 'checkbox', checked: todasT, disabled: !libresT.length, onChange: () => marcar(sm.filas, 't', !todasT), title: 'Envío de toda la semana' })),
+                h('td', null, h('input', { type: 'checkbox', checked: todasE, disabled: !libresE.length, onChange: () => marcar(sm.filas, 'e', !todasE), title: 'Empaquetado de toda la semana' })),
+                h('td', { colSpan: 4 }, 'Semana del ' + envDM(sm.lunes) + ' al ' + envDM(envSumar(sm.lunes, 6)) + ' · ' + sm.filas.length + ' pedido(s)'),
+                h('td', { className: 'num' }, '')),
+              ...sm.filas.map(f => {
+                const s = selDe(f), cT = cobroT[String(f.e.envio_id)], cE = cobroE[String(f.e.envio_id)];
+                return h('tr', { key: 'f' + f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
+                  h('td', null, libreT(f) ? h('input', { type: 'checkbox', checked: !!s.t, onChange: () => marcar([f], 't', !s.t) }) : h('span', { className: 'muted', title: 'Cobrado el ' + envDM(cT.fecha) }, '✓ ' + envDM(cT.fecha))),
+                  h('td', null, libreE(f) ? h('input', { type: 'checkbox', checked: !!s.e, onChange: () => marcar([f], 'e', !s.e) }) : h('span', { className: 'muted', title: 'Cobrado el ' + envDM(cE.fecha) }, '✓ ' + envDM(cE.fecha))),
+                  h('td', null, envDM(f.e.dia_entrega)),
+                  h('td', null, linkVenta(f.e)),
+                  h('td', null, f.e.localidad || '—'),
+                  h('td', null, f.zona || 'falta zona'),
+                  h('td', { className: 'num' }, (s.t || s.e) ? money((s.t ? (f.tarifa || 0) : 0) + (s.e ? NOVAFLEX_EMPAQUETADO : 0)) : '—'));
+              })
             ];
           })))),
         h('div', { style: { marginTop: 10, fontWeight: 700 } },
-          'Marcados: ' + elegidos.length + ' envío(s) · estimado ' + money(estimadoElegidos) +
+          'Marcados: ' + itemsForm.filter(x => x.tarifa).length + ' envío(s) y ' + itemsForm.filter(x => x.empaq).length + ' empaquetado(s) · estimado ' + money(estimadoForm) +
           (importeForm > 0 ? ' · cobrado ' + money(importeForm) + ' · ' : ''),
-          importeForm > 0 && h('span', { style: colorDif(importeForm - estimadoElegidos) }, 'diferencia ' + textoDif(importeForm - estimadoElegidos))),
+          importeForm > 0 && h('span', { style: colorDif(importeForm - estimadoForm) }, 'diferencia ' + textoDif(importeForm - estimadoForm))),
         h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
           h('button', { type: 'button', className: 'add-btn', onClick: guardarCobro }, form.id ? 'Guardar cambios' : 'Guardar cobro'),
           h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => { setForm(null); setAviso(''); } }, 'Cancelar'))),
       cobrosOrd.length > 0 && h('div', { className: 'table-scroll', style: { marginTop: 12 } }, h('table', { className: 'env-tabla' },
-        h('thead', null, h('tr', null, ['Fecha', 'Cobrado', 'Envíos', 'Estimado del panel', 'Diferencia', 'Nota', ''].map((c, i) => h('th', { key: i }, c)))),
+        h('thead', null, h('tr', null, ['Fecha', 'Cobrado', 'Pedidos', 'Estimado del panel', 'Diferencia', 'Renglones', ''].map((c, i) => h('th', { key: i }, c)))),
         h('tbody', null, cobrosOrd.flatMap(c => {
           const r = resumenCobro(c);
-          const filasC = (c.envios || []).map(x => ({ x, f: filaPorId[String(x.id)] }));
+          const lista = c.envios || [];
           return [
             h('tr', { key: c.id },
-              h('td', null, envDM(c.fecha) + '/' + String(c.fecha).slice(0, 4)),
+              h('td', null, envDM(c.fecha) + '/' + String(c.fecha).slice(0, 4) + (c.nota ? ' · ' + c.nota : '')),
               h('td', { className: 'num' }, h('strong', null, money(c.importe))),
-              h('td', null, (c.envios || []).length ? (c.envios || []).length + ' envío(s)' : h('span', { style: { color: 'var(--red-glow)' } }, 'sin asignar')),
+              h('td', null, lista.length ? lista.filter(tieneT).length + ' envío(s) · ' + lista.filter(tieneE).length + ' empaq.' : h('span', { style: { color: 'var(--red-glow)' } }, 'sin marcar')),
               h('td', { className: 'num' }, money(r.estimado) + (r.sinZona ? ' (' + r.sinZona + ' sin zona)' : '')),
-              h('td', { className: 'num', style: colorDif(r.dif) }, (c.envios || []).length ? textoDif(r.dif) : '—'),
-              h('td', { className: 'muted' }, c.nota || ''),
+              h('td', { className: 'num', style: colorDif(r.dif) }, lista.length ? textoDif(r.dif) : '—'),
+              h('td', { style: (c.renglones || []).length ? (r.renglonesOk ? { color: 'var(--lime)' } : { color: 'var(--red-glow)' }) : null }, (c.renglones || []).length ? (r.renglonesOk ? 'todos coinciden' : r.controles.filter(k => !(k.okCant && k.okImp)).length + ' no coincide(n)') : '—'),
               h('td', { style: { whiteSpace: 'nowrap' } },
                 h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => setAbierto(a => a === c.id ? null : c.id) }, abierto === c.id ? 'Cerrar' : 'Ver'), ' ',
                 h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => editarCobro(c) }, 'Editar'), ' ',
                 h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => quitarCobro(c) }, 'Quitar'))),
             abierto === c.id && h('tr', { key: c.id + 'd' }, h('td', { colSpan: 7 },
-              filasC.length === 0 ? h('div', { className: 'sub-empty' }, 'Este cobro no tiene envíos asignados: tocá Editar y marcalos.') :
+              (c.renglones || []).length > 0 && h('table', { className: 'env-tabla', style: { marginBottom: 10 } },
+                h('thead', null, h('tr', null, ['Renglón del reporte', 'Período', 'Detalle', 'Cantidad', 'Importe', 'Panel: pedidos', 'Panel: estimado', 'Control'].map(t => h('th', { key: t }, t)))),
+                h('tbody', null, c.renglones.map((rg, i) => {
+                  const k = r.controles[i];
+                  return h('tr', { key: i },
+                    h('td', null, CONCEPTOS[rg.concepto] || rg.concepto), h('td', null, rangoTxt(rg)), h('td', { className: 'muted' }, rg.detalle || ''),
+                    h('td', { className: 'num' }, rg.cantidad), h('td', { className: 'num' }, money(rg.importe)),
+                    h('td', { className: 'num' }, k.marcados), h('td', { className: 'num' }, money(k.estimado)),
+                    h('td', { style: k.okCant && k.okImp ? { color: 'var(--lime)' } : { color: 'var(--red-glow)' } },
+                      k.okCant && k.okImp ? 'coincide' : [!k.okCant && 'cantidad ' + rg.cantidad + ' vs ' + k.marcados, !k.okImp && 'importe ' + textoDif((Number(rg.importe) || 0) - k.estimado)].filter(Boolean).join(' · ')));
+                }),
+                Math.abs(r.sumaRenglones - Number(c.importe)) >= 1 && h('tr', null, h('td', { colSpan: 8, style: { color: 'var(--red-glow)' } }, 'Los renglones suman ' + money(r.sumaRenglones) + ' y el total del cobro es ' + money(c.importe) + '.')))),
+              lista.length === 0 ? h('div', { className: 'sub-empty' }, 'Este cobro no tiene pedidos marcados: tocá Editar y marcalos.') :
               h('table', { className: 'env-tabla' },
-                h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Localidad', 'CP', 'Zona', 'Tarifa', 'Empaquetado', 'Estimado'].map(t => h('th', { key: t }, t)))),
-                h('tbody', null, filasC.map(({ x, f }) => f ? h('tr', { key: x.id, className: f.total == null ? 'env-falta' : '' },
-                  h('td', null, envDM(f.e.dia_entrega)), h('td', null, linkVenta(f.e)), h('td', null, f.e.localidad || '—'),
-                  h('td', null, envCp(f.e.cp) || '—'), h('td', null, selZona(f)),
-                  h('td', { className: 'num' }, f.tarifa != null ? money(f.tarifa) : '—'),
-                  h('td', { className: 'num' }, f.total != null ? money(NOVAFLEX_EMPAQUETADO) : '—'),
-                  h('td', { className: 'num' }, f.total != null ? money(f.total) : '—'))
-                  : h('tr', { key: x.id }, h('td', null, envDM(x.entrega)), h('td', null, '#' + x.venta), h('td', { colSpan: 5, className: 'muted' }, 'fuera del rango "Desde": se usa lo estimado al cargarlo'), h('td', { className: 'num' }, x.estimado != null ? money(x.estimado) : '—'))))),
-              Math.abs(r.dif) >= 1 && h('p', { className: 'lineas-hint' }, 'Novaflex cobró ' + money(c.importe) + ' y el panel estima ' + money(r.estimado) + ' (' + textoDif(r.dif) + '). Revisá la zona de cada envío y si los envíos marcados son los que figuran en su liquidación; si la diferencia es de tarifa o de empaquetado, hay que actualizar la lista de precios.')))
+                h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Localidad', 'CP', 'Zona', 'Cobró', 'Estimado'].map(t => h('th', { key: t }, t)))),
+                h('tbody', null, lista.map(x => {
+                  const f = filaPorId[String(x.id)];
+                  const cobro = [tieneT(x) && 'envío', tieneE(x) && 'empaquetado'].filter(Boolean).join(' + ');
+                  return f ? h('tr', { key: x.id, className: tieneT(x) && f.total == null ? 'env-falta' : '' },
+                    h('td', null, envDM(f.e.dia_entrega)), h('td', null, linkVenta(f.e)), h('td', null, f.e.localidad || '—'),
+                    h('td', null, envCp(f.e.cp) || '—'), h('td', null, selZona(f)), h('td', null, cobro),
+                    h('td', { className: 'num' }, money(estimadoItem(x))))
+                    : h('tr', { key: x.id }, h('td', null, envDM(x.entrega)), h('td', null, '#' + x.venta), h('td', { colSpan: 3, className: 'muted' }, 'fuera del rango "Desde": se usa lo estimado al cargarlo'), h('td', null, cobro), h('td', { className: 'num' }, money(estimadoItem(x))));
+                }))),
+              Math.abs(r.dif) >= 1 && h('p', { className: 'lineas-hint' }, 'Novaflex cobró ' + money(c.importe) + ' y el panel estima ' + money(r.estimado) + ' (' + textoDif(r.dif) + '). Revisá en los renglones qué período o concepto no coincide, la zona de cada pedido y si los pedidos marcados son los del reporte; si la diferencia es de tarifa o de empaquetado, hay que actualizar la lista de precios.')))
           ];
         })))),
     ),
