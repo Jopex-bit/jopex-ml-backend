@@ -137,7 +137,7 @@ function productosDe(ordenes, mapa = {}) {
       const extra = (it.item?.variation_attributes || []).map(v => v.value_name).filter(Boolean)
         .filter(v => !(titulo + ' ' + sku).toLowerCase().includes(String(v).toLowerCase()));
       const base = sku ? (factor > 1 ? sku.replace(/[-_ ]?PACK\s*\d+$/i, '') || sku : sku) : titulo;
-      out.push({ cant, factor, unidades: cant * factor, fisico: base + (extra.length ? ` (${extra.join(', ')})` : ''), titulo });
+      out.push({ cant, factor, unidades: cant * factor, fisico: base + (extra.length ? ` (${extra.join(', ')})` : ''), titulo, sku, familia: info.familia || '' });
     }
   }
   return out;
@@ -150,6 +150,36 @@ function textoMensajero(productos) {
   const l = productos.map(lineaMensajero);
   if (l.length <= 1) return `Hola, tengo ${l[0] || ''}`.trim();
   return `Hola, tengo para esta venta: ${l.slice(0, -1).join(', ')} y ${l[l.length - 1]}`;
+}
+
+// Stock que queda en Flex después de esta venta, por familia (unidades físicas). Sale del panel
+// (clave jopex_flex_stock, que el panel guarda al calcular Stock). Si la foto del panel es anterior
+// a la venta, se le restan las unidades vendidas y se marca como aproximado.
+// Ventas Flex ya avisadas (por número de venta), para descontar las que el panel todavía no vio.
+const ventasFlexAvisadas = new Map();
+function quedanEnFlex(productos, flex, fechaVenta, nro) {
+  if (!flex || (!flex.porSku && !flex.porFamilia)) return [];
+  const tFoto = flex.fecha ? new Date(flex.fecha).getTime() : 0;
+  const claveDe = p => {
+    if (p.familia && flex.porFamilia && flex.porFamilia[p.familia] != null) return { k: p.familia, nombre: p.familia, base: flex.porFamilia[p.familia] };
+    const st = (flex.porSku || {})[String(p.sku || '').toUpperCase()];
+    return st && st.unidades != null ? { k: st.familia || String(p.sku).toUpperCase(), nombre: st.familia || p.fisico, base: st.unidades } : null;
+  };
+  const t = new Date(fechaVenta || Date.now()).getTime();
+  const esta = new Map();
+  for (const p of productos) {
+    const c = claveDe(p);
+    if (c) esta.set(c.k, { ...c, u: (esta.has(c.k) ? esta.get(c.k).u : 0) + p.unidades });
+  }
+  if (!esta.size) return [];
+  if (nro) ventasFlexAvisadas.set(String(nro), { t, porClave: Object.fromEntries([...esta].map(([k, v]) => [k, v.u])) });
+  for (const [k, v] of ventasFlexAvisadas) if (v.t < Date.now() - 15 * 86400000) ventasFlexAvisadas.delete(k);
+  return [...esta.values()].map(c => {
+    // Todo lo avisado después de la foto del panel (incluida esta venta) ya salió de Flex.
+    const vendidas = [...ventasFlexAvisadas.values()].filter(v => v.t > tFoto && v.t <= t).reduce((a, v) => a + (v.porClave[c.k] || 0), 0)
+      + (!nro && t > tFoto ? c.u : 0);
+    return { nombre: c.nombre, unidades: Math.max(0, (Number(c.base) || 0) - vendidas), aprox: vendidas > 0 };
+  });
 }
 
 // Arma el mensaje a partir de la orden (o las órdenes de un mismo envío) y el envío de ML.
@@ -186,6 +216,8 @@ function armarMensaje(orden, envio, { ordenes = [orden], mapa = {} } = {}) {
 
   if (tipo === 'FLEX' && productos.length) {
     lineas.push('', 'Para el mensajero:', `<code>${esc(textoMensajero(productos))}</code>`);
+    const quedan = quedanEnFlex(productos, mapa.__flex, orden.date_created, orden.pack_id || orden.id);
+    if (quedan.length) lineas.push('', quedan.map(q => `📦 Quedan en Flex: <b>${q.aprox ? '≈' : ''}${esc(q.unidades)} u</b>${q.nombre ? ' de ' + esc(q.nombre) : ''}${q.unidades <= 3 ? ' ⚠ reponer' : ''}`).join('\n'));
   }
   const nro = String(orden.pack_id || orden.id);
   lineas.push('', `Venta …${esc(nro.slice(-6))}` + (ordenes.length > 1 ? ` · ${ordenes.length} productos en un envío` : '')
@@ -273,6 +305,7 @@ module.exports = (app) => {
         const comp = Array.isArray(c.componentes) && c.componentes.length === 1 ? c.componentes[0] : null;
         mapa[c.mlItemId] = { sku: (c.sku || '').trim(), familia: (c.familia || '').trim(), factor: comp ? Math.max(1, Number(comp.cantidad) || 1) : 1 };
       }
+      try { mapa.__flex = JSON.parse((g && g.datos && g.datos.jopex_flex_stock) || 'null'); } catch (e) { mapa.__flex = null; }
       cacheProductos = { en: Date.now(), mapa };
     } catch (e) {
       console.error('[notif] no se pudieron leer los productos del panel:', e.message);
@@ -341,7 +374,9 @@ module.exports = (app) => {
     const minimo = ahora - HORAS_VENTA_NUEVA * 3600000;
     const out = { primera_vez: !guardado, desde: new Date(activa).toISOString(), revisadas: 0, avisadas: 0, errores: 0, ventas: [] };
 
-    for (const o of await ventasPagadasDesde(simular ? minimo : Math.max(minimo, activa))) {
+    // De la más vieja a la más nueva: así el "Quedan en Flex" de cada aviso sale en orden.
+    const pagadas = (await ventasPagadasDesde(simular ? minimo : Math.max(minimo, activa))).sort((a, b) => Date.parse(a.date_created) - Date.parse(b.date_created));
+    for (const o of pagadas) {
       const id = String(o.id);
       const creada = Date.parse(o.date_created);
       const anterior = !(creada >= activa); // también si la fecha no se entiende

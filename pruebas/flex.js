@@ -263,5 +263,26 @@ const callar = async (f) => { const e = console.error, l = console.log; console.
     assert(copiado().length <= 256);
     assert(!/SECRET/.test(copiado()));
   });
+  await prueba('dice cuántas quedan en Flex y descuenta las ventas que el panel todavía no vio', async () => {
+    const a = mundo();
+    M.datos.jopex_estado_panel = { datos: {
+      jopex_costos_productos: JSON.stringify([{ mlItemId: 'MLF1', sku: 'COLLAR-TAG-GATOS', familia: 'COLLAR TAG GATOS' },
+        { mlItemId: 'MLF2', sku: 'COLLAR-TAG-GATOS-PACK2', familia: 'COLLAR TAG GATOS', componentes: [{ cantidad: '2' }] }]),
+      jopex_flex_stock: JSON.stringify({ fecha: new Date(Date.now() - 2 * HORA).toISOString(), porFamilia: { 'COLLAR TAG GATOS': 10 }, porSku: {} })
+    } };
+    venta(501, 1, { orden: { order_items: [item('MLF1', 'COLLAR-TAG-GATOS')] } });
+    venta(502, 0.5, { orden: { order_items: [item('MLF2', 'COLLAR-TAG-GATOS-PACK2')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(M.mensajes.length, 2);
+    const quedan = M.mensajes.map(t => (t.match(/Quedan en Flex: <b>([^<]+)<\/b>/) || [])[1]).sort();
+    assert.deepStrictEqual(quedan, ['≈7 u', '≈9 u']);
+    assert(M.mensajes.every(t => t.includes('de COLLAR TAG GATOS')));
+  });
+  await prueba('sin la foto de Flex del panel, no inventa cuántas quedan', async () => {
+    const a = mundo(); panelCon([]);
+    venta(503, 0.1, { orden: { order_items: [item('MLA1', 'X')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert(!M.mensajes[0].includes('Quedan en Flex'));
+  });
   console.log('\n' + n + ' pruebas OK');
 })().catch((e) => { console.error('FALLÓ', e); process.exit(1); });
