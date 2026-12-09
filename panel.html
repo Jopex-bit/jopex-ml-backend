@@ -1458,10 +1458,13 @@ function gruposVisibles(grupos, seleccion) {
 // 'promoAhora' = la oferta vigente con menor precio; 'promosProgramadas' = las próximas franjas.
 // Si la oferta ya terminó desde la última sincronización, no se usa.
 function promoVigente(m) {
+  const ahora = Date.now();
   const a = m && m.promoAhora;
-  if (!a || !(Number(a.precio) > 0)) return null;
-  if (a.hasta && new Date(a.hasta).getTime() < Date.now()) return null;
-  return a;
+  if (a && Number(a.precio) > 0 && !(a.hasta && new Date(a.hasta).getTime() < ahora)) return a;
+  // Las ofertas relámpago vienen en franjas de 12 h: si la de la última sincronización ya terminó,
+  // vale la franja programada que está en curso ahora (así el precio final no vuelve al de lista).
+  return ((m && m.promosProgramadas) || []).find(x => x && Number(x.precio) > 0 &&
+    x.desde && new Date(x.desde).getTime() <= ahora && (!x.hasta || new Date(x.hasta).getTime() > ahora)) || null;
 }
 function promosProximas(m) {
   return ((m && m.promosProgramadas) || []).filter(x => x && x.desde && new Date(x.desde).getTime() > Date.now());
@@ -1746,6 +1749,390 @@ function AvisoMargenMinimo({ lineas, contexto = 'con el precio final' }) {
     lineas.map((l, i) => h('div', { key: i }, (l.cond ? l.cond + ': ' : '') + 'a ' + moneyDual(l.precio) + (l.conPromo === false ? ' (sin promo)' : '') + ' te queda ' + pct(l.margenPct) + ' de salida (piso ' + pct(l.minimo) + ')')));
 }
 
+// ---------- Costos por unidad y cascada en dos niveles (auditoría UX 08/12/2026, ítems 4, 5, 6 y 12) ----------
+// Nivel 1 · MARGEN DE SALIDA = precio final − cargo ML − envío al comprador (+ bonificación Flex) − costo del producto.
+// Nivel 2 · MARGEN REAL = salida − flete al depósito − almacenamiento Full − IIBB − publicidad.
+// Cada costo sale de un dato de origen (factura, envío, campaña) y el panel divide; nada se carga "por unidad" a mano.
+//  - Almacenamiento Full e IIBB (percepción de la factura de ML): del último mes cargado en Evolución.
+//  - Retención de IIBB de Mercado Pago: promedio real de las ventas (/api/costos/iibb).
+//  - Flete al depósito: los envíos con su costo (Andreani), promedio ponderado por unidades.
+//  - Publicidad: inversión de las publicaciones de la familia ÷ unidades vendidas (con los packs), misma ventana de Ads.
+//  - Envío Flex: tarifa Novaflex promedio por la mezcla real de zonas + empaquetado − bonificación de ML
+//    (verificado en ventas del 30/11 al 07/12: ML bonifica $699 en CABA y $899 en provincia, sin importar el precio).
+const CU_CLAVE = 'jopex_costos_unidad';
+const CU_BONIF_ML = { CABA: 699, otras: 899 };
+const CU_INICIAL = {
+  // Del informe de noviembre aprobado por el dueño (08/12/2026).
+  fletes: [
+    { id: 'fl20261124', fecha: '2026-11-24', destino: 'FULL', familia: 'COLLAR TAG GATOS', unidades: 35, costo: 16296.35,
+      nota: 'Parte del collar en la factura de Andreani de $19.385,75 (repartida por volumen): $465,61 por collar' },
+    { id: 'fl20261027', fecha: '2026-10-27', destino: 'Flex', familia: 'COLLAR TAG GATOS', unidades: 50, costo: 16965,
+      nota: 'Andreani Chaco → Flex (supuesto: las 50 u eran collares)' }
+  ],
+  etiquetasCampana: {},
+  // Mezcla de zonas de las ventas Flex del 3/11 al 8/12 (8 CABA · 5 C1 · 6 C2 · 4 C3) con las tarifas del 07/12.
+  // Se reemplaza sola cada vez que se abre el módulo Flex.
+  novaflex: { tarifa: 5926.09, empaq: 1500, bonif: 829.43, n: 23, desde: '2026-11-03', hasta: '2026-12-08',
+    porZona: { 'CABA': 8, 'Cordón 1': 5, 'Cordón 2': 6, 'Cordón 3': 4 }, fecha: '2026-12-08T12:00:00.000Z', origen: 'informe de noviembre' }
+};
+function cuLeer() {
+  try {
+    const s = window.localStorage.getItem(CU_CLAVE);
+    if (s) { const o = JSON.parse(s); return { ...CU_INICIAL, ...o }; }
+  } catch (e) {}
+  return JSON.parse(JSON.stringify(CU_INICIAL));
+}
+function cuGuardar(cfg) {
+  try { window.localStorage.setItem(CU_CLAVE, JSON.stringify(cfg)); } catch (e) {}
+  try { window.dispatchEvent(new Event('jopex-costos-unidad')); } catch (e) {}
+}
+function useCostosUnidad() {
+  const [cfg, setCfg] = React.useState(cuLeer);
+  React.useEffect(() => {
+    const on = () => setCfg(cuLeer());
+    window.addEventListener('jopex-costos-unidad', on);
+    return () => window.removeEventListener('jopex-costos-unidad', on);
+  }, []);
+  const cambiar = fn => { const n = fn(cuLeer()); cuGuardar(n); setCfg(n); };
+  return [cfg, cambiar];
+}
+const cuHoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
+const cuDias = (iso) => { if (!iso) return Infinity; const t = new Date(String(iso).length <= 10 ? iso + 'T12:00:00' : iso).getTime(); return isNaN(t) ? Infinity : (Date.now() - t) / 86400000; };
+const cuFecha = iso => { if (!iso) return '—'; const s = String(iso).slice(0, 10).split('-'); return s.length === 3 ? s[2] + '/' + s[1] : String(iso); };
+const cuSumDia = (iso, n) => { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+// Período de un mes de Evolución: del 7 de ese mes al 6 del siguiente (el que ML factura como el mes siguiente).
+function cuPeriodoMes(nombre) {
+  const meses = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+  const i = meses.indexOf(nombre);
+  if (i < 0) return null;
+  const hoy = new Date();
+  let y = hoy.getFullYear();
+  if (i > hoy.getMonth()) y -= 1;
+  const dd = n => String(n).padStart(2, '0');
+  const desde = y + '-' + dd(i + 1) + '-07';
+  const y2 = i === 11 ? y + 1 : y, m2 = i === 11 ? 1 : i + 2;
+  return { desde, hasta: y2 + '-' + dd(m2) + '-06' };
+}
+// Último mes de Evolución que tiene cargado el campo (y ventas, para sacar el %).
+function cuUltimoMes(evol, campo) {
+  const orden = ['Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+  for (let i = orden.length - 1; i >= 0; i--) {
+    const d = evol && evol[orden[i]];
+    const v = d ? Math.abs(Number(d[campo])) : 0;
+    if (v > 0) return { mes: orden[i], monto: v, ventas: Number(d.ventas) || 0, ...(cuPeriodoMes(orden[i]) || {}) };
+  }
+  return null;
+}
+// Todo lo compartido entre productos, leído una vez por render.
+function cuContexto(stockProductos, costosProductos) {
+  const leer = (k, def) => { try { const s = window.localStorage.getItem(k); return s ? JSON.parse(s) : def; } catch (e) { return def; } };
+  const evol = leer('jopex_evolucion_datos', {});
+  const ads = leer('jopex_ads', {});
+  const ult = leer('jopex_ultima_sync', {});
+  const grupos = agruparStock(stockProductos || [], costosProductos || []);
+  const fams = agruparFamiliasStock(grupos);
+  // Unidades físicas vendidas por FULL (todos los productos) en un período: reparten el almacenamiento.
+  const control = sumarControl(grupos.filter(g => g.virtual && g.virtual.mlItemId).map(g => ({ p: g.virtual, factor: g.factor })));
+  const almMes = cuUltimoMes(evol, 'costosFull');
+  let alm = null;
+  if (almMes) {
+    const u = (control.ventasControl || []).filter(d => d.fecha >= almMes.desde && d.fecha <= almMes.hasta).reduce((t, d) => t + (Number(d.full) || 0), 0);
+    alm = { ...almMes, unidades: u, porUnidad: u > 0 ? almMes.monto / u : null };
+  }
+  const percMes = cuUltimoMes(evol, 'impuestos');
+  const iibbPerc = percMes && percMes.ventas > 0 ? { ...percMes, pct: percMes.monto / percMes.ventas * 100 } : null;
+  const ret = leerIibb();
+  const iibbRet = ret && !ret.sinDato && ret.pct > 0 ? ret : null;
+  return { evol, ads, ult, grupos, fams, alm, iibbPerc, iibbRet, cfg: cuLeer() };
+}
+// Datos de la familia (o del SKU suelto): publicaciones, ventas por día en unidades físicas, envíos de stock.
+function cuFamilia(ctx, g, todos) {
+  const fam = familiaDe(g);
+  const sku = (g.sku || (g.miembros[0] && g.miembros[0].sku) || '').trim();
+  const regs = (todos || []).filter(c => fam ? (c.familia || '').trim() === fam : (c.sku || '').trim().toUpperCase() === sku.toUpperCase());
+  const items = new Set(regs.map(c => c.mlItemId).filter(Boolean));
+  const f = fam ? ctx.fams.find(x => x.nombre === fam) : null;
+  const sg = !f ? ctx.grupos.find(x => (x.sku || '').toUpperCase() === sku.toUpperCase()) : null;
+  const virtual = f ? f.virtual : sg ? sg.virtual : null;
+  const tieneFlex = !!(virtual && (Number(virtual.vendidasFlex) > 0 || (virtual.movimientosFlex || []).length > 0 || (virtual.flexConteo && virtual.flexConteo.fecha)));
+  return { clave: fam || sku, nombre: fam || sku, items, virtual, tieneFlex };
+}
+function cuUnidadesVendidas(virtual, desde, hasta) {
+  if (!virtual) return 0;
+  return (virtual.ventasControl || []).filter(d => d.fecha >= desde && d.fecha <= hasta)
+    .reduce((t, d) => t + (Number(d.full) || 0) + (Number(d.propias) || 0) + (Number(d.flex) || 0) + (Number(d.sin_dato) || 0), 0);
+}
+// Publicidad por unidad física: solo campañas "Permanente" (las de Prueba y Puntual se muestran aparte).
+function cuPublicidad(ctx, fa) {
+  const sync = ctx.ads && ctx.ads.sync;
+  if (!sync || !sync.ventana) return null;
+  const et = ctx.cfg.etiquetasCampana || {};
+  const camps = [];
+  (sync.campanas || []).forEach(c => {
+    const inv = (c.anuncios || []).filter(a => fa.items.has(a.item_id)).reduce((t, a) => t + (Number(a.metricas && a.metricas.inversion) || 0), 0);
+    if (inv > 0) camps.push({ id: String(c.id), nombre: c.nombre, inversion: inv, etiqueta: et[String(c.id)] || 'permanente' });
+  });
+  const inversion = camps.filter(c => c.etiqueta === 'permanente').reduce((t, c) => t + c.inversion, 0);
+  const aparte = camps.filter(c => c.etiqueta !== 'permanente').reduce((t, c) => t + c.inversion, 0);
+  const unidades = cuUnidadesVendidas(fa.virtual, sync.ventana.desde, sync.ventana.hasta);
+  return { camps, inversion, aparte, unidades, porUnidad: unidades > 0 ? inversion / unidades : null, desde: sync.ventana.desde, hasta: sync.ventana.hasta, fecha: sync.fecha };
+}
+// Flete al depósito por unidad: envíos de los últimos 12 meses con costo cargado, ponderado por unidades.
+function cuFlete(ctx, fa, destino) {
+  const lista = (ctx.cfg.fletes || []).filter(x => x.destino === destino && (x.familia || '').trim().toUpperCase() === fa.clave.toUpperCase() && Number(x.unidades) > 0 && Number(x.costo) > 0 && cuDias(x.fecha) <= 365)
+    .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+  if (!lista.length) return { lista, porUnidad: null, ultima: null };
+  const u = lista.reduce((t, x) => t + Number(x.unidades), 0);
+  const c = lista.reduce((t, x) => t + Number(x.costo), 0);
+  return { lista, porUnidad: c / u, ultima: lista[0], unidades: u, costo: c };
+}
+// Envíos de Stock de la familia que todavía no tienen su costo en la lista de fletes.
+function cuEnviosSinCosto(ctx, fa) {
+  const v = fa.virtual;
+  if (!v) return [];
+  const out = [];
+  (v.movimientosFull || []).forEach(m => { if (Number(m.unidades) > 0 && m.fecha) out.push({ destino: 'FULL', fecha: m.fecha, unidades: Number(m.unidades) }); });
+  (v.movimientosFlex || []).forEach(m => { if (m.tipo === 'envio' && Number(m.unidades) > 0 && m.fecha) out.push({ destino: 'Flex', fecha: m.fecha, unidades: Number(m.unidades) }); });
+  (v.envios || []).forEach(e => { if (Number(e.unidadesFull) > 0 && e.fechaDespachoFull) out.push({ destino: 'FULL', fecha: e.fechaDespachoFull, unidades: Number(e.unidadesFull) }); });
+  const ya = ctx.cfg.fletes || [];
+  return out.filter(o => cuDias(o.fecha) <= 365 && !ya.some(x => x.destino === o.destino && x.fecha === o.fecha && Number(x.unidades) === o.unidades && (x.familia || '').trim().toUpperCase() === fa.clave.toUpperCase()))
+    .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+}
+const CU_ESTADO = {
+  ok: { txt: 'Al día', cls: 'cu-ok' },
+  revisar: { txt: 'Revisar', cls: 'cu-revisar' },
+  viejo: { txt: 'Desactualizado', cls: 'cu-viejo' },
+  falta: { txt: 'Falta el dato', cls: 'cu-viejo' }
+};
+// Cálculo completo para una publicación a su precio final. f = unidades físicas por venta (pack).
+function cuCalcular({ ctx, g, todos, m, prim, costo, loteCosto, tasasCuotas }) {
+  const pf = precioFinalDe(m);
+  if (!pf || !(costo > 0)) return null;
+  const precio = pf.precio;
+  const fa = cuFamilia(ctx, g, todos);
+  const comp = Array.isArray(prim.componentes) && prim.componentes.length === 1 ? prim.componentes[0] : null;
+  const f = comp ? Math.max(1, Number(comp.cantidad) || 1) : 1;
+  const pe = { ...prim, ...m, envioML: prim.envioML, cargoVenta: m.cargoVenta || prim.cargoVenta };
+  const mp = margenConPrecio(precio, pe, costo, tasasCuotas);
+  const cargo = mp.comVar + mp.fijo + mp.fin;
+  const cargoPct = Number(pe.cargoVenta) || 0;
+  const nov = ctx.cfg.novaflex || CU_INICIAL.novaflex;
+  const flFull = cuFlete(ctx, fa, 'FULL');
+  const flFlex = cuFlete(ctx, fa, 'Flex');
+  const pub = cuPublicidad(ctx, fa);
+  const log = m.logistica || prim.logistica || '';
+  const cols = [];
+  if (log === 'fulfillment') { cols.push('FULL'); if (fa.tieneFlex) cols.push('FLEX'); }
+  else if (log === 'self_service') cols.push('FLEX');
+  else { cols.push('ME'); if (fa.tieneFlex) cols.push('FLEX'); }
+  const columna = k => {
+    const envio = k === 'FLEX' ? (Number(nov.tarifa) || 0) + (Number(nov.empaq) || 0) : mp.envio;
+    const bonif = k === 'FLEX' ? Number(nov.bonif) || 0 : 0;
+    const salida = precio - cargo - envio + bonif - costo;
+    const fl = k === 'FULL' ? flFull : k === 'FLEX' ? flFlex : null;
+    const flete = fl && fl.porUnidad != null ? fl.porUnidad * f : 0;
+    const alm = k === 'FULL' && ctx.alm && ctx.alm.porUnidad != null ? ctx.alm.porUnidad * f : 0;
+    const perc = ctx.iibbPerc ? precio * ctx.iibbPerc.pct / 100 : 0;
+    const ret = ctx.iibbRet ? precio * ctx.iibbRet.pct / 100 : 0;
+    const antes = salida - flete - alm - perc - ret;
+    const publicidad = pub && pub.porUnidad != null ? pub.porUnidad * f : 0;
+    const real = antes - publicidad;
+    return {
+      k, titulo: k === 'FULL' ? 'FULL' : k === 'FLEX' ? 'FLEX' : 'Desde Rodríguez Peña',
+      envio, envioDe: k === 'FLEX' ? 'Novaflex' : 'ML', bonif, salida, salidaPct: salida / precio * 100,
+      flete, alm, perc, ret, otros: flete + alm + perc + ret + publicidad, antes, antesPct: antes / precio * 100,
+      publicidad, real, realPct: real / precio * 100,
+      techo: antes, maxPub20: antes - precio * PISO_REAL / 100
+    };
+  };
+  // Estado de cada dato (2b).
+  const est = [];
+  const e = (k, nombre, estado, detalle) => est.push({ k, nombre, estado, detalle });
+  e('cargo', 'Cargo y envío de ML', cuDias(ctx.ult.costos) <= 7 ? 'ok' : 'viejo', 'sincronizado ' + cuFecha(ctx.ult.costos));
+  e('costo', 'Costo del producto', loteCosto && loteCosto.enUso && Number(loteCosto.enUso.quedan) < 20 ? 'revisar' : 'ok', loteCosto && loteCosto.enUso ? 'lote ' + loteCosto.enUso.n + ', quedan ' + loteCosto.enUso.quedan : '');
+  if (cols.includes('FLEX')) e('novaflex', 'Envío Flex (Novaflex)', cuDias(nov.fecha) <= 7 ? 'ok' : 'viejo', 'mezcla de zonas del ' + cuFecha(nov.desde) + ' al ' + cuFecha(nov.hasta));
+  if (cols.includes('FULL')) e('fleteFull', 'Flete a FULL', !flFull.ultima ? 'falta' : cuDias(flFull.ultima.fecha) <= 60 ? 'ok' : 'revisar', flFull.ultima ? 'último envío ' + cuFecha(flFull.ultima.fecha) : 'sin envíos con costo');
+  if (cols.includes('FLEX')) e('fleteFlex', 'Flete a Flex', !flFlex.ultima ? 'falta' : cuDias(flFlex.ultima.fecha) <= 60 ? 'ok' : 'revisar', flFlex.ultima ? 'último envío ' + cuFecha(flFlex.ultima.fecha) : 'sin envíos con costo');
+  const venceMes = x => !x ? 'falta' : cuDias(x.hasta) <= 35 ? 'ok' : 'viejo';
+  if (cols.includes('FULL')) e('alm', 'Almacenamiento Full', ctx.alm && ctx.alm.porUnidad == null ? 'revisar' : venceMes(ctx.alm), ctx.alm ? 'Evolución ' + ctx.alm.mes : 'cargá Costos FULL en Evolución');
+  e('perc', 'IIBB (percepción de ML)', venceMes(ctx.iibbPerc), ctx.iibbPerc ? 'Evolución ' + ctx.iibbPerc.mes : 'cargá Impuestos en Evolución');
+  e('ret', 'IIBB (retención de Mercado Pago)', !ctx.iibbRet ? 'falta' : cuDias(ctx.iibbRet.generado_en) <= 7 ? 'ok' : 'viejo', ctx.iibbRet ? 'calculado ' + cuFecha(ctx.iibbRet.generado_en) : 'sincronizá una publicación');
+  e('pub', 'Publicidad', !pub ? 'falta' : cuDias(pub.fecha) <= 3 ? (pub.unidades < 20 && pub.inversion > 0 ? 'revisar' : 'ok') : 'viejo', pub ? 'Ads del ' + cuFecha(pub.fecha) + (pub.unidades < 20 && pub.inversion > 0 ? ' · poca base (' + pub.unidades + ' u), puede variar mucho' : '') : 'sin datos de Ads');
+  return { precio, pf, f, fa, cargo, cargoPct, costo, cols: cols.map(columna), nov, flFull, flFlex, pub, est, alm: ctx.alm, iibbPerc: ctx.iibbPerc, iibbRet: ctx.iibbRet };
+}
+// Semáforo del margen real: rojo < 20 % · amarillo 20 % a 25 % · verde ≥ 25 %.
+function cuNivelReal(p) { return p < PISO_REAL ? { c: 'red', w: 'Bajo el piso' } : p < PISO_REAL + 5 ? { c: 'amber', w: 'Cerca del piso' } : { c: 'green', w: 'Bien' }; }
+function cuNivelSalida(p, prim) { const nv = nivelMargen(p, prim); return nv ? { c: nv.nivel, w: nv.palabra } : { c: 'green', w: 'Bien' }; }
+function CuPunto({ nivel }) { return React.createElement('span', { className: 'cu-punto cu-punto-' + nivel.c, title: nivel.w }); }
+// Simulador de fletes: costo por unidad según cuántas mande (el envío más grande suele costar más: usar la cotización real).
+function CuSimulador({ r, fa }) {
+  const h = React.createElement;
+  const [dest, setDest] = React.useState(r.cols.some(c => c.k === 'FULL') ? 'FULL' : 'Flex');
+  const fl = dest === 'FULL' ? r.flFull : r.flFlex;
+  const ult = fl && fl.ultima;
+  const [unid, setUnid] = React.useState('100');
+  const [monto, setMonto] = React.useState(ult ? String(Math.round(Number(ult.costo))) : '');
+  React.useEffect(() => { setMonto(ult ? String(Math.round(Number(ult.costo))) : ''); }, [dest]);
+  const u = Number(unid) || 0, c = Number(monto) || 0;
+  const hoyU = fl && fl.porUnidad != null ? fl.porUnidad : null;
+  const nueva = u > 0 && c > 0 ? c / u : null;
+  const puntos = nueva != null && hoyU != null ? (hoyU - nueva) * r.f / r.precio * 100 : null;
+  return h('div', { className: 'cu-sim' },
+    h('div', { className: 'cu-sim-fila' },
+      'Si mando ', h('input', { type: 'number', min: 1, value: unid, onChange: ev => setUnid(ev.target.value), className: 'cu-sim-in' }),
+      ' unidades a ', h('select', { value: dest, onChange: ev => setDest(ev.target.value) }, h('option', { value: 'FULL' }, 'FULL'), h('option', { value: 'Flex' }, 'Flex')),
+      ' y el envío cuesta $', h('input', { type: 'number', min: 0, value: monto, onChange: ev => setMonto(ev.target.value), className: 'cu-sim-in' }),
+      ult ? h('span', { className: 'muted' }, ' (último: ' + money(Math.round(Number(ult.costo))) + ' por ' + ult.unidades + ' u)') : null),
+    nueva != null && h('div', { className: 'cu-sim-res' },
+      '→ ', h('b', null, money(Math.round(nueva)) + ' por unidad'),
+      hoyU != null ? ' (hoy ' + money(Math.round(hoyU)) + ')' : '',
+      puntos != null ? ' · el margen ' + (puntos >= 0 ? 'sube ' : 'baja ') + pct(Math.abs(puntos)) .replace('%', '') + ' puntos' : ''),
+    c > 0 && h('div', { className: 'muted cu-sim-tira' }, [25, 50, 100, 200].map(n => n + ' u: ' + money(Math.round(c / n))).join('  ·  ')),
+    h('div', { className: 'muted cu-sim-nota' }, 'Un envío más grande probablemente cueste más: usá la cotización real de Andreani para ese tamaño.'));
+}
+// Tabla "Costos por unidad" (2a) con la carga de los datos de origen que no vienen de ML.
+function CuTablaCostos({ r, cambiar, cfg }) {
+  const h = React.createElement;
+  const [verFletes, setVerFletes] = React.useState(false);
+  const fa = r.fa;
+  const sin = cuEnviosSinCosto({ cfg }, fa);
+  const ks = r.cols.map(c => c.k);
+  const val = (k, fn) => ks.map(k2 => h('td', { key: k2, className: 'cu-num' }, fn(r.cols.find(c => c.k === k2), k2)));
+  const estDe = k => { const e = r.est.find(x => x.k === k); return e ? h('span', { className: 'cu-estado ' + CU_ESTADO[e.estado].cls }, CU_ESTADO[e.estado].txt) : null; };
+  const m = n => n > 0 ? money(Math.round(n)) : '·';
+  const fila = (key, nombre, celdas, como, periodo, estadoK) => h('tr', { key }, h('td', null, nombre), celdas, h('td', { className: 'cu-como' }, como), h('td', null, periodo), h('td', null, estadoK ? estDe(estadoK) : null));
+  const pubTxt = r.pub ? (r.pub.porUnidad != null ? 'Inversión de ' + r.pub.camps.length + ' campaña(s) ' + money(Math.round(r.pub.inversion)) + ' ÷ ' + r.pub.unidades + ' u vendidas' : 'Sin unidades vendidas en la ventana de Ads') : 'Sin datos de Ads';
+  const nov = r.nov;
+  const filas = [
+    fila('cargo', 'Cargo ML', ks.map(k => h('td', { key: k, className: 'cu-num' }, pct(r.cargoPct))), '% de la publicación (sincroniza ML)', '·', 'cargo'),
+    fila('envio', 'Envío al comprador', val('envio', c => c.k === 'FLEX' ? money(Math.round(c.envio)) + ' − ' + money(Math.round(c.bonif)) : money(Math.round(c.envio))),
+      ks.includes('FLEX') ? 'ML / Novaflex: tarifa promedio por zona ' + money(Math.round(nov.tarifa)) + ' + empaquetado ' + money(nov.empaq) + ', menos bonificación de ML (CABA $699, provincia $899)' : 'Lo que informa ML para la publicación',
+      ks.includes('FLEX') ? cuFecha(nov.desde) + ' a ' + cuFecha(nov.hasta) + ' (' + nov.n + ' envíos)' : '·', ks.includes('FLEX') ? 'novaflex' : 'cargo'),
+    fila('costo', 'Costo del producto' + (r.f > 1 ? ' (pack x' + r.f + ')' : ''), ks.map(k => h('td', { key: k, className: 'cu-num' }, money(Math.round(r.costo)))), 'Lote en uso o componentes', '·', 'costo'),
+    fila('flete', 'Flete al depósito', val('flete', c => c.k === 'ME' ? '·' : m(c.flete)),
+      h('span', null, 'Envíos ÷ unidades, ponderado' + (r.flFull.lista.length ? ' · FULL ' + r.flFull.lista.length + ' envío(s)' : '') + (r.flFlex.lista.length ? ' · Flex ' + r.flFlex.lista.length + ' envío(s)' : ''), ' ',
+        h('button', { type: 'button', className: 'link-btn', onClick: () => setVerFletes(v => !v) }, verFletes ? 'Cerrar' : 'Ver y cargar envíos' + (sin.length ? ' (' + sin.length + ' sin costo)' : ''))),
+      (r.flFull.ultima || r.flFlex.ultima) ? 'último ' + cuFecha(((r.flFull.ultima || {}).fecha || '') > ((r.flFlex.ultima || {}).fecha || '') ? r.flFull.ultima.fecha : r.flFlex.ultima.fecha) : '·',
+      ks.includes('FULL') ? 'fleteFull' : 'fleteFlex'),
+    ks.includes('FULL') && fila('alm', 'Almacenamiento Full', val('alm', c => c.k === 'FULL' ? m(c.alm) : '·'),
+      r.alm ? 'Factura ' + money(Math.round(r.alm.monto)) + ' ÷ ' + r.alm.unidades + ' u vendidas por FULL' : 'Falta "Costos FULL" en Evolución', r.alm ? r.alm.mes + ' (' + cuFecha(r.alm.desde) + ' a ' + cuFecha(r.alm.hasta) + ')' : '·', 'alm'),
+    fila('perc', 'IIBB (percepción en la factura de ML)', val('perc', c => m(c.perc)),
+      r.iibbPerc ? money(Math.round(r.iibbPerc.monto)) + ' ÷ ventas ' + money(Math.round(r.iibbPerc.ventas)) + ' = ' + pct(r.iibbPerc.pct) + ' del precio' : 'Falta "Impuestos" en Evolución', r.iibbPerc ? r.iibbPerc.mes : '·', 'perc'),
+    fila('ret', 'IIBB (retención de Mercado Pago)', val('ret', c => m(c.ret)),
+      r.iibbRet ? 'Retenido ÷ vendido en ' + (r.iibbRet.ventas || '?') + ' ventas = ' + pct(r.iibbRet.pct) + ' del precio' : 'Sin dato', r.iibbRet && r.iibbRet.desde ? 'desde ' + cuFecha(r.iibbRet.desde) : '·', 'ret'),
+    fila('pub', 'Publicidad', val('pub', c => m(c.publicidad)), pubTxt + (r.pub && r.pub.aparte > 0 ? ' · aparte (Prueba/Puntual): ' + money(Math.round(r.pub.aparte)) : ''),
+      r.pub ? cuFecha(r.pub.desde) + ' a ' + cuFecha(r.pub.hasta) : '·', 'pub')
+  ].filter(Boolean);
+  const fletesFam = (cfg.fletes || []).filter(x => (x.familia || '').trim().toUpperCase() === fa.clave.toUpperCase()).sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+  const setFlete = (id, campo, v) => cambiar(c => ({ ...c, fletes: (c.fletes || []).map(x => x.id === id ? { ...x, [campo]: v } : x) }));
+  const agregar = base => cambiar(c => ({ ...c, fletes: [...(c.fletes || []), { id: 'fl' + Date.now(), familia: fa.clave, destino: 'FULL', fecha: cuHoy(), unidades: '', costo: '', nota: '', ...base }] }));
+  const quitar = id => cambiar(c => ({ ...c, fletes: (c.fletes || []).filter(x => x.id !== id) }));
+  return h('div', { className: 'cu-tabla-wrap' },
+    h('table', { className: 'cu-tabla' },
+      h('thead', null, h('tr', null, h('th', null, 'Costo'), r.cols.map(c => h('th', { key: c.k, className: 'cu-num' }, c.titulo)), h('th', null, 'Cómo sale'), h('th', null, 'Período'), h('th', null, 'Estado'))),
+      h('tbody', null, filas)),
+    verFletes && h('div', { className: 'cu-fletes' },
+      h('h5', null, 'Fletes al depósito de ' + fa.nombre),
+      h('table', { className: 'cu-tabla' },
+        h('thead', null, h('tr', null, ['Fecha', 'Destino', 'Unidades', 'Costo del envío', 'Por unidad', 'Nota', ''].map((t, i) => h('th', { key: i }, t)))),
+        h('tbody', null,
+          fletesFam.map(x => h('tr', { key: x.id },
+            h('td', null, h('input', { type: 'date', value: x.fecha || '', onChange: ev => setFlete(x.id, 'fecha', ev.target.value) })),
+            h('td', null, h('select', { value: x.destino, onChange: ev => setFlete(x.id, 'destino', ev.target.value) }, h('option', { value: 'FULL' }, 'FULL'), h('option', { value: 'Flex' }, 'Flex'))),
+            h('td', null, h('input', { type: 'number', min: 0, className: 'cu-in-chico', value: x.unidades, onChange: ev => setFlete(x.id, 'unidades', ev.target.value) })),
+            h('td', null, h('input', { type: 'number', min: 0, className: 'cu-in-medio', value: x.costo, placeholder: '$ de la factura', onChange: ev => setFlete(x.id, 'costo', ev.target.value) })),
+            h('td', { className: 'cu-num' }, Number(x.unidades) > 0 && Number(x.costo) > 0 ? money(Math.round(Number(x.costo) / Number(x.unidades))) : '—'),
+            h('td', null, h('input', { type: 'text', value: x.nota || '', placeholder: 'factura, reparto…', onChange: ev => setFlete(x.id, 'nota', ev.target.value) })),
+            h('td', null, h('button', { type: 'button', className: 'link-btn', onClick: () => { if (window.confirm('¿Quitar este flete?')) quitar(x.id); } }, 'Quitar')))),
+          sin.map((s, i) => h('tr', { key: 's' + i, className: 'cu-sin-costo' },
+            h('td', null, cuFecha(s.fecha)), h('td', null, s.destino), h('td', null, s.unidades),
+            h('td', { colSpan: 3 }, h('span', { className: 'muted' }, 'Envío de Stock sin costo cargado')),
+            h('td', null, h('button', { type: 'button', className: 'link-btn', onClick: () => agregar({ fecha: s.fecha, destino: s.destino, unidades: s.unidades }) }, 'Cargar costo')))))),
+      h('button', { type: 'button', className: 'add-btn ghost-btn', onClick: () => agregar({}) }, '+ Agregar un flete'),
+      h('div', { className: 'lineas-hint' }, 'Si una factura trae varios productos, cargá la parte de esta familia (por ejemplo, repartida por volumen). Cuenta lo de los últimos 12 meses.'),
+      h(CuSimulador, { r, fa })),
+    r.pub && r.pub.camps.length > 0 && h('div', { className: 'cu-campanas' },
+      h('h5', null, 'Campañas de ' + fa.nombre + ' (' + cuFecha(r.pub.desde) + ' a ' + cuFecha(r.pub.hasta) + ')'),
+      r.pub.camps.map(c => h('div', { key: c.id, className: 'cu-camp' },
+        h('span', null, c.nombre), h('b', null, money(Math.round(c.inversion))),
+        h('select', { value: c.etiqueta, onChange: ev => cambiar(x => ({ ...x, etiquetasCampana: { ...(x.etiquetasCampana || {}), [c.id]: ev.target.value } })) },
+          h('option', { value: 'permanente' }, 'Permanente (cuenta en el costo)'), h('option', { value: 'prueba' }, 'Prueba (aparte)'), h('option', { value: 'puntual' }, 'Puntual (aparte)')))),
+      h('div', { className: 'lineas-hint' }, 'Se suman solo las publicaciones de esta familia. Unidades vendidas con los packs (un pack x2 son 2).')));
+}
+// Cascada en dos niveles de una publicación, con FULL y FLEX lado a lado (C3).
+function CascadaCostos({ g, prim, costo, loteCosto, tasasCuotas, todos, stockProductos, titulo }) {
+  const h = React.createElement;
+  const [cfg, cambiar] = useCostosUnidad();
+  const [verOtros, setVerOtros] = React.useState(false);
+  const [verTabla, setVerTabla] = React.useState(false);
+  // Publicación a mostrar: la que más vendió en los últimos 30 días (o la primera con precio).
+  const candidatos = g.miembros.filter(m => precioFinalDe(m));
+  const ventas30 = m => { const sp = (stockProductos || []).find(x => x.mlItemId && x.mlItemId === m.mlItemId); const desde = cuSumDia(cuHoy(), -30); return sp ? (sp.ventasControl || []).filter(d => d.fecha >= desde).reduce((t, d) => t + (Number(d.full) || 0) + (Number(d.flex) || 0) + (Number(d.propias) || 0) + (Number(d.sin_dato) || 0), 0) : 0; };
+  const porDefecto = candidatos.slice().sort((a, b) => ventas30(b) - ventas30(a))[0];
+  const [elegida, setElegida] = React.useState(porDefecto ? porDefecto.id : '');
+  React.useEffect(() => {
+    if (!leerIibb().sinDato || window.__jopexIibbPedido) return;
+    const cfgB = leerCfgBackend();
+    if (!cfgB.url) return;
+    window.__jopexIibbPedido = true;
+    fetch(cfgB.url.replace(/\/+$/, '') + '/api/costos/iibb', { headers: cfgB.key ? { 'x-api-key': cfgB.key } : {} })
+      .then(r => r.ok ? r.json() : null)
+      .then(j => { if (j && j.pct != null) { window.localStorage.setItem('jopex_iibb_promedio', JSON.stringify(j)); cuGuardar(cuLeer()); } })
+      .catch(() => {});
+  }, []);
+  const m = candidatos.find(x => x.id === elegida) || porDefecto;
+  if (!m || !(costo > 0)) return null;
+  const ctx = cuContexto(stockProductos, todos);
+  ctx.cfg = cfg;
+  const r = cuCalcular({ ctx, g, todos, m, prim, costo, loteCosto, tasasCuotas });
+  if (!r) return null;
+  const pv = r.pf.promo;
+  const lista = Number(m.precioML) || 0;
+  const n = x => money(Math.round(x));
+  const filaN = (key, nombre, fn, cls) => h('tr', { key, className: cls || '' }, h('td', null, nombre), r.cols.map(c => h('td', { key: c.k, className: 'cu-num' }, fn(c))));
+  const datosMal = r.est.filter(e => e.estado !== 'ok');
+  const ok = r.est.length - datosMal.length;
+  const otrosTxt = r.cols.map(c => '−' + n(c.otros)).join(' / ');
+  const linea = r.cols.map(c => { const nv = cuNivelReal(c.realPct); return h('span', { key: c.k, className: 'cu-real-item' }, (r.cols.length > 1 ? c.titulo + ' ' : '') + n(c.real) + ' (' + pct(c.realPct) + ') ', h(CuPunto, { nivel: nv })); });
+  return h('div', { className: 'cu-cascada' },
+    h('div', { className: 'cu-cabecera' },
+      h('div', null,
+        h('b', null, (titulo || r.fa.nombre) + ' · Precio final ' + n(r.precio)),
+        h('span', { className: 'muted' }, pv ? ' (lista ' + n(lista) + ' · promo −' + pct(pv.descuento_pct != null ? pv.descuento_pct : (1 - r.precio / lista) * 100) + ')' : ' (sin promo)')),
+      candidatos.length > 1 && h('div', { className: 'cu-chips' }, candidatos.map((x, i) => h('button', {
+        key: x.id, type: 'button', className: 'cu-chip' + (x.id === m.id ? ' cu-chip-on' : ''), onClick: () => setElegida(x.id),
+        title: (x.mlItemId || '') + ' · ' + (x.nombre || '')
+      }, (x.mlItemId || 'Publicación ' + (i + 1)).replace(/^MLA/, '…').slice(-7) + ' · ' + n(precioFinalDe(x).precio))))),
+    h('table', { className: 'cu-tabla cu-tabla-cascada' },
+      r.cols.length > 1 && h('thead', null, h('tr', null, h('th', null, ''), r.cols.map(c => h('th', { key: c.k, className: 'cu-num' }, c.titulo)))),
+      h('tbody', null,
+        filaN('p', 'Precio final' + (pv ? ' (con promo)' : ''), () => n(r.precio)),
+        filaN('c', '− Cargo ML ' + pct(r.cargoPct), () => '−' + n(r.cargo)),
+        filaN('e', '− Envío al comprador', c => c.envio > 0 ? '−' + n(c.envio) + ' (' + c.envioDe + ')' : '$0'),
+        r.cols.some(c => c.bonif > 0) && filaN('b', '+ Bonificación de envío Flex (ML)', c => c.bonif > 0 ? '+' + n(c.bonif) : '·'),
+        filaN('k', '− Costo del producto' + (r.f > 1 ? ' (x' + r.f + ')' : ''), () => '−' + n(r.costo)),
+        filaN('s', 'MARGEN DE SALIDA', c => h('span', null, n(c.salida) + '  ' + pct(c.salidaPct) + ' ', h(CuPunto, { nivel: cuNivelSalida(c.salidaPct, prim) }), ' ', h('span', { className: 'muted' }, cuNivelSalida(c.salidaPct, prim).w)), 'cu-total'))),
+    h('div', { className: 'cu-real' },
+      h('button', { type: 'button', className: 'link-btn', onClick: () => setVerOtros(v => !v) }, (verOtros ? '▾' : '▸') + ' Otros costos ' + otrosTxt),
+      h('span', { className: 'muted' }, ' · Margen real '), linea, h('span', { className: 'muted' }, ' (piso ' + pct(PISO_REAL) + ')')),
+    verOtros && h('table', { className: 'cu-tabla cu-tabla-cascada cu-nivel2' },
+      h('tbody', null,
+        filaN('fl', '− Flete al depósito (Andreani)', c => c.k === 'ME' ? '·' : c.flete > 0 ? '−' + n(c.flete) : 'falta'),
+        r.cols.some(c => c.k === 'FULL') && filaN('al', '− Almacenamiento Full', c => c.k === 'FULL' ? (c.alm > 0 ? '−' + n(c.alm) : 'falta') : '·'),
+        filaN('pe', '− IIBB percepción (factura ML)', c => c.perc > 0 ? '−' + n(c.perc) : 'falta'),
+        filaN('re', '− IIBB retención (Mercado Pago)', c => c.ret > 0 ? '−' + n(c.ret) : '·'),
+        filaN('an', '= Antes de publicidad', c => n(c.antes) + '  ' + pct(c.antesPct), 'cu-sub'),
+        filaN('pu', '− Publicidad' + (r.pub ? ' (' + cuFecha(r.pub.desde) + ' a ' + cuFecha(r.pub.hasta) + ')' : ''), c => c.publicidad > 0 ? '−' + n(c.publicidad) : r.pub && r.pub.porUnidad != null ? '$0' : 'falta'),
+        filaN('mr', 'MARGEN REAL', c => h('span', null, n(c.real) + '  ' + pct(c.realPct) + ' ', h(CuPunto, { nivel: cuNivelReal(c.realPct) }), ' ', h('span', { className: 'muted' }, cuNivelReal(c.realPct).w)), 'cu-total'),
+        r.pub && r.pub.porUnidad != null && filaN('te', 'Publicidad: uso del techo', c => c.techo > 0 ? pct(c.publicidad / c.techo * 100) + ' de ' + n(c.techo) + ' · máx. para 20 % real: ' + n(Math.max(0, c.maxPub20)) : '—', 'cu-nota'))),
+    h('div', { className: 'cu-datos' },
+      'Datos: ' + ok + ' al día',
+      datosMal.length > 0 && h('span', { className: 'cu-datos-mal' }, ' · ' + datosMal.map(e => e.nombre + ' ' + CU_ESTADO[e.estado].txt.toLowerCase() + (e.detalle ? ' (' + e.detalle + ')' : '')).join(' · ') + ' ⚠'),
+      ' ', h('button', { type: 'button', className: 'link-btn', onClick: () => setVerTabla(v => !v) }, verTabla ? 'Cerrar costos por unidad' : 'Costos por unidad')),
+    verTabla && h(CuTablaCostos, { r, cambiar, cfg }),
+    h('div', { className: 'lineas-hint cu-pie' }, 'Porcentajes sobre el precio final. Packs: los costos por unidad física se multiplican por el tamaño del pack; Novaflex y la bonificación se cobran una vez por envío.'));
+}
+
 // ---------- Precio manual (redondeado) por publicación ----------
 // Partiendo de un precio elegido a mano (por ejemplo el sugerido redondeado hacia arriba), muestra
 // cuánto cobra ML, cuánto deposita y cuánto queda de margen real. Usa el costo, el envío, el % de
@@ -1814,7 +2201,7 @@ function SugerenciaEnvio({ p, onUsar }) {
     ' En Flex, en cambio, ML no cobra envío: va lo que cobra la mensajería menos la bonificación.');
 }
 
-function GrupoSkuCard({ g, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate, tasasCuotas, onUpdateTasa, tcBelo, cotizaciones, stockProductos, familias, tamFamilia, onCopiarFamilia, onAplicarML }) {
+function GrupoSkuCard({ g, todos, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate, tasasCuotas, onUpdateTasa, tcBelo, cotizaciones, stockProductos, familias, tamFamilia, onCopiarFamilia, onAplicarML }) {
   const h = React.createElement;
   const [abierta, setAbierta] = useState('');
   // Lo compartido (costo, envío, cargo, margen) se lee de la primera publicación que lo tenga cargado.
@@ -1896,8 +2283,9 @@ function GrupoSkuCard({ g, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate
         h(CampoInput, { label: '% Mg. de Utilidad deseado', prefix: '%', value: pctCampo(prim.mgUtilidad), onChange: v => onUpdateGrupo('mgUtilidad', v) }),
         h(CampoInput, { label: '% Mg. mínimo de salida (vacío = piso fijo ' + pct(PISO_SALIDA) + ')', prefix: '%', value: prim.mgMinimo == null ? '' : prim.mgMinimo, onChange: v => onUpdateGrupo('mgMinimo', v) }))),
     h(AvisoMargenMinimo, { lineas: (() => { const lin = []; filas.forEach(f => { const mf = f.mpromo || f.mp; if (!mf) return; const nv = nivelMargen(mf.margenPct, prim); if (nv) lin.push({ nivel: nv.nivel, cond: f.cond ? f.cond.label : '', precio: f.mpromo ? Number(f.promo.precio) : f.pub, conPromo: !!f.mpromo, margenPct: mf.margenPct, minimo: nv.minimo }); }); return lin; })() }),
-    h('div', { className: 'promo-block' },
-      h('h4', null, 'Condiciones de venta'),
+    costoOk && h(CascadaCostos, { g, prim, costo, loteCosto, tasasCuotas, todos, stockProductos, titulo: g.sku }),
+    h('details', { className: 'promo-block env-plegable cu-plegable' },
+      h('summary', null, 'Todas las publicaciones: precio sugerido, precio manual y detalle'),
       !costoOk && h('div', { className: 'sub-empty' }, 'Cargá el costo del producto para ver el precio sugerido y los márgenes. Los precios publicados ya se ven abajo.'),
       h('div', { className: 'grupo-tabla-wrap' },
             h('table', { className: 'grupo-tabla' },
@@ -1936,13 +2324,15 @@ function GrupoSkuCard({ g, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate
       const m = g.miembros.find(x => x.id === abierta);
       return m ? h(ProductoCostoCard, {
         p: m, onUpdate: onUpdateMiembro, onRemove: onRemove, onDuplicate: onDuplicate, tasasCuotas: tasasCuotas, onAplicarML: onAplicarML,
-        onUpdateTasa: onUpdateTasa, tcBelo: tcBelo, cotizaciones: cotizaciones, stockProductos: stockProductos
+        onUpdateTasa: onUpdateTasa, tcBelo: tcBelo, cotizaciones: cotizaciones, stockProductos: stockProductos, sinCascada: true
       }) : null;
     })());
 }
 
 function ProductoCostoCard({
   p,
+  todos,
+  sinCascada,
   onUpdate,
   onRemove,
   tasasCuotas,
@@ -2233,7 +2623,8 @@ function ProductoCostoCard({
     label: "Margen real (USD)",
     value: tcBelo ? moneyUsd(r.reciboPorVenta / tcBelo) : '— (cargá el TC arriba)',
     highlight: !!tcBelo
-  }))))), r && !r.error && /*#__PURE__*/React.createElement(PrecioManualBloque, { p: p, r: r, tasasCuotas: tasasCuotas, onUpdate: onUpdate, tcBelo: tcBelo }),
+  }))))), verML && !sinCascada && React.createElement(CascadaCostos, { g: { sku: p.sku || '', miembros: [p] }, prim: p, costo: costoEf, loteCosto: loteCosto, tasasCuotas: tasasCuotas, todos: todos, stockProductos: stockProductos, titulo: p.sku || p.nombre }),
+  r && !r.error && /*#__PURE__*/React.createElement(PrecioManualBloque, { p: p, r: r, tasasCuotas: tasasCuotas, onUpdate: onUpdate, tcBelo: tcBelo }),
   r && !r.error && (() => {
     const h = React.createElement;
     const u = Number(p.unidadesProyectadas);
@@ -2813,6 +3204,7 @@ function CostosPanel({
     ? /*#__PURE__*/React.createElement(GrupoSkuCard, {
       key: 'sku-' + g.clave,
       g: g,
+      todos: productos,
       familias: Array.from(new Set(productos.map(p => (p.familia || '').trim()).filter(Boolean))).sort(),
       tamFamilia: familiaDe(g) ? agruparPorSku(productos).filter(x => familiaDe(x) === familiaDe(g)).length : 0,
       onCopiarFamilia: valores => copiarAFamilia(g, valores),
@@ -2830,6 +3222,7 @@ function CostosPanel({
     : /*#__PURE__*/React.createElement(ProductoCostoCard, {
       key: g.miembros[0].id,
       p: g.miembros[0],
+      todos: productos,
       onAplicarML: aplicarML,
       onUpdate: updateField,
       onRemove: removeProducto,
@@ -8252,6 +8645,26 @@ function CostosEnvioPanel(props) {
     if (zona && cp && Number(cp) >= 1500 && NOVAFLEX_TARIFAS[zona] != null) setCpZonas(p => ({ ...p, [cp]: zona }));
   };
 
+  // Promedio de Novaflex para "Costos por unidad" (Precios): ventas no canceladas de los últimos 35 días
+  // con zona. Bonificación: la que informa ML; si no, la verificada ($699 CABA, $899 provincia).
+  React.useEffect(() => {
+    const desdeP = cuSumDia(cuHoy(), -35);
+    const base = filas.filter(f => f.e.estado !== 'cancelled' && f.zona && NOVAFLEX_TARIFAS[f.zona] != null && String(f.e.dia_venta || f.e.fecha_venta || '').slice(0, 10) >= desdeP);
+    if (base.length < 5) return;
+    const porZona = {};
+    base.forEach(f => { porZona[f.zona] = (porZona[f.zona] || 0) + 1; });
+    const bon = f => f.credito && f.credito.dato === 'informado por ML' && f.credito.concepto === 'Bonificación por envío' ? f.credito.monto : (f.zona === 'CABA' ? CU_BONIF_ML.CABA : CU_BONIF_ML.otras);
+    const r2 = x => Math.round(x * 100) / 100;
+    const nov = {
+      tarifa: r2(base.reduce((t, f) => t + NOVAFLEX_TARIFAS[f.zona], 0) / base.length), empaq: NOVAFLEX_EMPAQUETADO,
+      bonif: r2(base.reduce((t, f) => t + bon(f), 0) / base.length), n: base.length, desde: desdeP, hasta: cuHoy(), porZona, origen: 'módulo Flex'
+    };
+    const cfg = cuLeer();
+    const ant = cfg.novaflex || {};
+    const igual = ['tarifa', 'bonif', 'n', 'desde', 'hasta'].every(k => ant[k] === nov[k]);
+    if (igual && cuDias(ant.fecha) < 1) return;
+    cuGuardar({ ...cfg, novaflex: { ...nov, fecha: new Date().toISOString() } });
+  }, [data, cpZonas, manual]);
   const entregados = filas.filter(f => f.e.estado === 'delivered').sort((a, b) => String(a.e.dia_entrega).localeCompare(String(b.e.dia_entrega)));
   const otros = filas.filter(f => f.e.estado !== 'delivered');
   const sinZona = entregados.filter(f => f.total == null);
@@ -8785,7 +9198,8 @@ const CLAVES_RESPALDO = [
   'jopex_envios_desde',
   'jopex_novaflex_cobros',
   'jopex_familias_stock_cfg',
-  'jopex_costos_efectivos'
+  'jopex_costos_efectivos',
+  'jopex_costos_unidad'
 ];
 
 // ---------------------------------------------------------------------------
@@ -9959,6 +10373,47 @@ function JopexPanel() {
         .hoy-punto-red { background: #ff5c5c; } .hoy-punto-amber { background: #f5c542; } .hoy-punto-green { background: #3ddc3c; }
         .hoy-nota { font-size: 12px; margin-top: 8px; }
         .hoy-aviso { background: rgba(245, 197, 66, 0.1); border: 1px solid rgba(245, 197, 66, 0.4); color: #f5c542; border-radius: 10px; padding: 8px 12px; font-size: 13px; margin-bottom: 8px; }
+        .cu-cascada { margin: 12px 0; padding: 14px 16px; border: 1px solid var(--border, #2a2f36); border-radius: 10px; background: var(--panel, #14171b); }
+        .cu-cabecera { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; font-size: 14px; }
+        .cu-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+        .cu-chip { font-size: 11.5px; padding: 3px 8px; border-radius: 12px; border: 1px solid var(--border, #2a2f36); background: transparent; color: var(--text-secondary, #a3b5cf); cursor: pointer; font-variant-numeric: tabular-nums; }
+        .cu-chip-on { border-color: var(--lime, #3ddc3c); color: var(--text-primary, #fff); }
+        .cu-tabla { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .cu-tabla th, .cu-tabla td { padding: 4px 8px; text-align: left; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: top; }
+        .cu-tabla th { color: var(--text-secondary, #a3b5cf); font-weight: 600; font-size: 12px; }
+        .cu-num { text-align: right !important; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .cu-tabla-cascada td:first-child { color: var(--text-secondary, #a3b5cf); }
+        .cu-total td { font-weight: 700; border-top: 1px solid var(--border, #2a2f36); }
+        .cu-total td:first-child { color: var(--text-primary, #fff); }
+        .cu-sub td { font-weight: 600; }
+        .cu-nota td { font-size: 12px; color: var(--text-secondary, #a3b5cf); }
+        .cu-nivel2 { margin-top: 4px; font-size: 12.5px; }
+        .cu-real { margin-top: 8px; font-size: 12.5px; }
+        .cu-real-item { margin-right: 10px; font-variant-numeric: tabular-nums; }
+        .cu-punto { display: inline-block; width: 9px; height: 9px; border-radius: 50%; vertical-align: middle; }
+        .cu-punto-green { background: var(--lime, #3ddc3c); }
+        .cu-punto-amber { background: var(--amber-glow, #f5a623); }
+        .cu-punto-red { background: var(--red-glow, #ff4d5e); }
+        .cu-datos { margin-top: 8px; font-size: 12px; color: var(--text-secondary, #a3b5cf); }
+        .cu-datos-mal { color: var(--amber-glow, #f5a623); }
+        .cu-pie { margin-top: 6px; }
+        .cu-tabla-wrap { margin-top: 10px; overflow-x: auto; }
+        .cu-como { font-size: 12px; color: var(--text-secondary, #a3b5cf); min-width: 220px; }
+        .cu-estado { font-size: 11.5px; padding: 1px 7px; border-radius: 10px; white-space: nowrap; }
+        .cu-ok { background: rgba(61,220,60,0.12); color: var(--lime, #3ddc3c); }
+        .cu-revisar { background: rgba(245,166,35,0.14); color: var(--amber-glow, #f5a623); }
+        .cu-viejo { background: rgba(255,77,94,0.14); color: var(--red-glow, #ff4d5e); }
+        .cu-fletes, .cu-campanas { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--border, #2a2f36); }
+        .cu-fletes h5, .cu-campanas h5 { margin: 0 0 6px; font-size: 13px; }
+        .cu-fletes input, .cu-fletes select { background: transparent; color: inherit; border: 1px solid var(--border, #2a2f36); border-radius: 6px; padding: 3px 6px; font-size: 12.5px; }
+        .cu-in-chico { width: 70px; } .cu-in-medio { width: 110px; }
+        .cu-sin-costo td { color: var(--text-secondary, #a3b5cf); font-style: italic; }
+        .cu-camp { display: flex; gap: 10px; align-items: center; font-size: 12.5px; margin: 4px 0; }
+        .cu-camp select { background: transparent; color: inherit; border: 1px solid var(--border, #2a2f36); border-radius: 6px; padding: 2px 6px; font-size: 12px; }
+        .cu-sim { margin-top: 10px; padding: 10px; border-radius: 8px; background: rgba(255,255,255,0.03); font-size: 13px; }
+        .cu-sim-in { width: 90px; } .cu-sim-res { margin-top: 6px; } .cu-sim-tira { margin-top: 4px; font-size: 12px; font-variant-numeric: tabular-nums; } .cu-sim-nota { margin-top: 4px; font-size: 11.5px; }
+        .cu-sim select, .cu-sim input { background: transparent; color: inherit; border: 1px solid var(--border, #2a2f36); border-radius: 6px; padding: 2px 6px; }
+        .cu-plegable > summary { font-weight: 600; }
         .env-plegable { margin: 6px 0 10px; font-size: 13px; }
         .env-plegable > summary { cursor: pointer; color: var(--text-secondary, #aab); user-select: none; }
         .env-plegable > summary:hover { color: var(--text-primary, #fff); }
