@@ -5125,6 +5125,61 @@ async function traerStockML(cfg, productos) {
       return { copia, nuevos, actualizados, ventas };
 }
 
+// ---------- Stock por depósito de un vistazo ("Ver todos" de Stock) ----------
+// Una fila por familia (o SKU suelto): dónde está cada unidad, el total, Mín/Máx, cuánto pedir y
+// para cuántos días alcanza al ritmo del modelo. Usa los mismos cálculos que la ficha de cada
+// familia (calcularUbicacionesStock y calcularModeloStock): no hay otra cuenta.
+function StockPorDeposito({ grupos, familias, onElegir }) {
+  const h = React.createElement;
+  const [verSinDatos, setVerSinDatos] = useState(false);
+  const filas = [];
+  const vistas = {};
+  grupos.forEach(g => {
+    if (!g.familia) { filas.push({ id: g.id, nombre: g.sku || g.virtual.nombre || '(sin nombre)', v: g.virtual }); return; }
+    if (vistas[g.familia]) return;
+    vistas[g.familia] = true;
+    const f = familias.find(x => x.nombre === g.familia);
+    if (f) filas.push({ id: f.key, nombre: f.nombre, v: f.virtual, fam: true });
+  });
+  filas.forEach(x => {
+    try { x.u = calcularUbicacionesStock(x.v); } catch (e) { x.u = null; }
+    try { x.r = calcularModeloStock(x.v); } catch (e) { x.r = null; }
+    x.nivel = x.r ? nivelAlerta(x.v, x.r) : null;
+    x.total = x.r ? x.r.totalDisponible : (x.u ? x.u.totalDisponible : null);
+    x.dias = x.r && x.r.D > 0 && x.total != null ? Math.round(x.total / x.r.D) : null;
+  });
+  const orden = { red: 0, amber: 1, green: 2 };
+  const conModelo = filas.filter(x => x.r).sort((a, b) => (orden[a.nivel] - orden[b.nivel]) || (b.r.cantidadAPedir - a.r.cantidadAPedir));
+  const sinModelo = filas.filter(x => !x.r && x.u && (x.u.hayContado > 0 || x.u.ordenesEnTransito > 0));
+  const n = v => (v == null || isNaN(v) ? '—' : Number(v).toLocaleString('es-AR'));
+  const ESTADO = { red: 'Pedir ya', amber: 'Cerca del mínimo', green: 'Bien' };
+  const fila = x => {
+    const u = x.u || {};
+    const enCamino = (u.enCaminoAFull || 0) + (u.enCaminoAFlex || 0) + (u.ordenesEnTransito || 0);
+    return h('tr', { key: x.id, className: 'stock-vista-fila', onClick: () => onElegir(x.id), title: 'Abrir ' + x.nombre },
+      h('td', null, h('b', null, x.nombre)),
+      h('td', { className: 'num' }, n(u.stockFull)),
+      h('td', { className: 'num' }, n(u.enDepositoPropio)),
+      h('td', { className: 'num' }, u.flexActivo ? n(u.flexStock) : '—'),
+      h('td', { className: 'num muted', title: enCamino ? 'A FULL ' + (u.enCaminoAFull || 0) + ' · a Flex ' + (u.enCaminoAFlex || 0) + ' · importación ' + (u.ordenesEnTransito || 0) : '' }, enCamino ? n(enCamino) : '—'),
+      h('td', { className: 'num' }, h('b', null, n(x.total))),
+      h('td', { className: 'num' }, x.r ? n(x.r.Min) + ' / ' + n(x.r.Max) : '—'),
+      h('td', { className: 'num' }, x.r && x.r.cantidadAPedir > 0 ? n(x.r.cantidadAPedir) + (x.r.capitalAInvertir > 0 ? ' (≈US$' + Math.round(x.r.capitalAInvertir).toLocaleString('es-AR') + ')' : '') : '—'),
+      h('td', { className: 'num' }, x.dias != null ? '~' + n(x.dias) + ' días' : '—'),
+      h('td', null, x.nivel ? h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + x.nivel }), ESTADO[x.nivel]) : h('span', { className: 'muted' }, 'Sin modelo')));
+  };
+  const cab = h('thead', null, h('tr', null, ['Familia / SKU', 'FULL', 'Rodríguez Peña', 'Flex', 'En camino', 'Total', 'Mín / Máx', 'Pedir', 'Alcanza', 'Estado'].map(c => h('th', { key: c }, c))));
+  return h('section', { className: 'hoy-bloque' },
+    h('div', { className: 'hoy-bloque-head' }, h('h2', null, 'Stock por depósito')),
+    conModelo.length === 0 && sinModelo.length === 0
+      ? h('div', { className: 'sub-empty' }, 'Todavía no hay stock cargado. Sincronizá Stock con Mercado Libre.')
+      : h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla stock-vista' }, cab,
+          h('tbody', null, conModelo.map(fila), verSinDatos ? sinModelo.map(fila) : null))),
+    sinModelo.length > 0 && h('button', { type: 'button', className: 'link-btn', style: { marginTop: 8 }, onClick: () => setVerSinDatos(v => !v) },
+      verSinDatos ? 'Ocultar los ' + sinModelo.length + ' sin modelo' : 'Ver también ' + sinModelo.length + ' producto(s) con stock pero sin datos para el modelo'),
+    h('div', { className: 'muted hoy-nota' }, 'Tocá una fila para abrir su ficha. "Alcanza" = total disponible ÷ ritmo de venta del modelo. En las familias, collares equivalentes (pack x2 = 2).'));
+}
+
 function StockPanel({
   productosCostos,
   productos,
@@ -5429,9 +5484,7 @@ function StockPanel({
   }), "Agregar producto"))),
   msgStock && /*#__PURE__*/React.createElement("div", { className: "sync-ok" }, msgStock),
   errStock && /*#__PURE__*/React.createElement("div", { className: "competencia-error" }, errStock),
-  !seleccionado && /*#__PURE__*/React.createElement("div", {
-    className: "data-note"
-  }, "Elegí una familia o un SKU en el menú de la izquierda para ver su stock."), seleccionado && /*#__PURE__*/React.createElement(React.Fragment, null, alertaSeleccionado === 'red' && rSeleccionado && /*#__PURE__*/React.createElement("div", {
+  !seleccionado && h(StockPorDeposito, { grupos, familias, onElegir: id => setSelectedId(id) }), seleccionado && /*#__PURE__*/React.createElement(React.Fragment, null, alertaSeleccionado === 'red' && rSeleccionado && /*#__PURE__*/React.createElement("div", {
     className: "alert-banner"
   }, /*#__PURE__*/React.createElement(AlertTriangle, {
     size: 18
@@ -9916,6 +9969,9 @@ function JopexPanel() {
         .env-zona-btn { background: none; border: none; color: var(--text-secondary, #aab); cursor: pointer; font-size: 12px; padding: 0 4px; }
         .env-despachar td { font-size: 14px; }
         .env-sem-plegada { cursor: pointer; }
+        .stock-vista-fila { cursor: pointer; }
+        .stock-vista-fila:hover td { background: rgba(61, 220, 60, 0.06); }
+        .stock-vista td.num, .env-tabla td.num { font-variant-numeric: tabular-nums; }
         .env-texto-mensajero { font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; color: var(--text-secondary, #aab); }
         @media (max-width: 700px) { .hoy-fila { flex-direction: column; gap: 3px; } .hoy-fila-der { text-align: left; } }
         .dash-periodos { display: flex; gap: 6px; flex-wrap: wrap; }
