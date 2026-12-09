@@ -952,9 +952,12 @@ const PRODUCTOS_COSTOS_INICIAL = [{
 const money = n => n === '' || n == null || isNaN(n) ? '—' : `$${Number(n).toLocaleString('es-AR', {
   maximumFractionDigits: 2
 })}`;
+// 1 decimal (51,9%); debajo de 10 se dejan 2 para no perder los chicos (IIBB 1,86%).
 const pct = n => n === '' || n == null || isNaN(n) ? '—' : `${Number(n).toLocaleString('es-AR', {
-  maximumFractionDigits: 2
+  maximumFractionDigits: Math.abs(Number(n)) >= 10 ? 1 : 2
 })}%`;
+// Un % guardado con muchos decimales (51.907915) se muestra con 1; lo que se tipea no se toca.
+const pctCampo = v => (v !== '' && v != null && /\.\d{3,}/.test(String(v)) && !isNaN(v)) ? String(Math.round(Number(v) * 10) / 10) : v;
 
 // Fórmula real de tu hoja COSTO, verificada contra tus propios números:
 //   Subtotal          = Valor de Adquisición + Costo Envío ML
@@ -1890,7 +1893,7 @@ function GrupoSkuCard({ g, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate
         h('h4', null, 'Cargos de MELI y Mg. Utilidad'),
         h(CampoInput, { label: '% Cargo por venta', prefix: '%', value: prim.cargoVenta, onChange: v => onUpdateGrupo('cargoVenta', v) }),
         difiere('cargoVenta') && h('div', { className: 'data-note', style: { marginBottom: 0 } }, 'El % de cargo difiere entre las publicaciones de este SKU (se pisa con el valor que cargues acá).'),
-        h(CampoInput, { label: '% Mg. de Utilidad deseado', prefix: '%', value: prim.mgUtilidad, onChange: v => onUpdateGrupo('mgUtilidad', v) }),
+        h(CampoInput, { label: '% Mg. de Utilidad deseado', prefix: '%', value: pctCampo(prim.mgUtilidad), onChange: v => onUpdateGrupo('mgUtilidad', v) }),
         h(CampoInput, { label: '% Mg. mínimo de salida (vacío = piso fijo ' + pct(PISO_SALIDA) + ')', prefix: '%', value: prim.mgMinimo == null ? '' : prim.mgMinimo, onChange: v => onUpdateGrupo('mgMinimo', v) }))),
     h(AvisoMargenMinimo, { lineas: (() => { const lin = []; filas.forEach(f => { const mf = f.mpromo || f.mp; if (!mf) return; const nv = nivelMargen(mf.margenPct, prim); if (nv) lin.push({ nivel: nv.nivel, cond: f.cond ? f.cond.label : '', precio: f.mpromo ? Number(f.promo.precio) : f.pub, conPromo: !!f.mpromo, margenPct: mf.margenPct, minimo: nv.minimo }); }); return lin; })() }),
     h('div', { className: 'promo-block' },
@@ -2142,7 +2145,7 @@ function ProductoCostoCard({
   /*#__PURE__*/React.createElement(CampoInput, {
     label: "% Mg. de Utilidad deseado",
     prefix: "%",
-    value: p.mgUtilidad,
+    value: pctCampo(p.mgUtilidad),
     onChange: v => onUpdate(p.id, 'mgUtilidad', v)
   }), /*#__PURE__*/React.createElement(CampoInput, {
     label: '% Mg. mínimo de salida (vacío = piso fijo ' + pct(PISO_SALIDA) + ')',
@@ -9203,13 +9206,13 @@ function JopexPanel() {
     className: "jopex-root"
   }, /*#__PURE__*/React.createElement("style", null, `
         .jopex-root {
-          --bg: #000000;
-          --panel: #0a0a0a;
+          --bg: #0e1013; /* gris muy oscuro en vez de negro puro (auditoría UX 08/12) */
+          --panel: #14171b;
           --panel-2: #050505;
           --card-bg: rgba(20, 20, 20, 0.65);
           --border-soft: rgba(255, 255, 255, 0.08);
           --text-primary: #eaf2ff;
-          --text-secondary: #8ca3c4;
+          --text-secondary: #a3b5cf; /* más contraste para el texto chico */
           --lime: #3ddc3c;
           --navy: #16335c;
           --blue-glow: #3d9bff;
@@ -10110,7 +10113,7 @@ function JopexPanel() {
           line-height: 1;
         }
         .kpi-sub {
-          font-size: 11px;
+          font-size: 12px;
           color: var(--text-secondary);
           margin-top: 6px;
         }
@@ -10371,7 +10374,7 @@ function JopexPanel() {
           font-family: 'Rajdhani', sans-serif; font-size: 14px; font-weight: 700;
           margin: 0; color: var(--text-primary);
         }
-        .lineas-hint { font-size: 11.5px; color: var(--text-secondary); margin: 6px 0 10px; line-height: 1.5; }
+        .lineas-hint { font-size: 12.5px; color: var(--text-secondary); margin: 6px 0 10px; line-height: 1.5; }
         .linea-row {
           display: flex; flex-wrap: wrap;
           gap: 10px; align-items: flex-end; margin-bottom: 12px;
