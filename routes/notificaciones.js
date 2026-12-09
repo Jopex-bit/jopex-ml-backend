@@ -76,17 +76,40 @@ function chatIds() {
   return String(process.env.TELEGRAM_CHAT_ID || '').split(',').map(s => s.trim()).filter(Boolean);
 }
 
-async function enviarTelegram(texto) {
+// Botones del mensaje (opcional): { copiar: 'texto', copiarEtiqueta, url, urlEtiqueta }.
+// "Copiar" usa el botón copy_text de Telegram (CopyTextButton, Bot API 7.11): copia el texto
+// al portapapeles con un toque. Si Telegram rechaza los botones (versión vieja, texto largo),
+// el mensaje sale igual, sin botones y con el link escrito al final.
+const MAX_COPIAR = 256; // límite del texto de copy_text
+function tecladoDe(b) {
+  if (!b) return null;
+  const filas = [];
+  if (b.copiar) filas.push([{ text: b.copiarEtiqueta || '📋 Copiar', copy_text: { text: String(b.copiar).slice(0, MAX_COPIAR) } }]);
+  if (b.url) filas.push([{ text: b.urlEtiqueta || 'Abrir', url: b.url }]);
+  return filas.length ? { inline_keyboard: filas } : null;
+}
+
+async function enviarTelegram(texto, { botones } = {}) {
   const bot = process.env.TELEGRAM_BOT_TOKEN;
   const ids = chatIds();
   if (!bot || !ids.length) throw new Error('Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID.');
+  const teclado = tecladoDe(botones);
   const errores = [];
   for (const chat_id of ids) {
+    const cuerpo = { chat_id, text: texto, parse_mode: 'HTML', disable_web_page_preview: true };
     try {
-      await axios.post(`https://api.telegram.org/bot${bot}/sendMessage`, {
-        chat_id, text: texto, parse_mode: 'HTML', disable_web_page_preview: true,
-      }, { timeout: 10000 });
+      await axios.post(`https://api.telegram.org/bot${bot}/sendMessage`,
+        teclado ? { ...cuerpo, reply_markup: teclado } : cuerpo, { timeout: 10000 });
     } catch (e) {
+      // Botones rechazados (400): se reintenta una vez sin botones, con el link escrito.
+      if (teclado && e.response?.status === 400) {
+        try {
+          await axios.post(`https://api.telegram.org/bot${bot}/sendMessage`,
+            { ...cuerpo, text: texto + (botones.url ? '\n' + esc(botones.url) : '') }, { timeout: 10000 });
+          console.error(`[notif] ${chat_id}: Telegram rechazó los botones (${e.response?.data?.description || 400}); salió sin botones.`);
+          continue;
+        } catch (e2) { e = e2; }
+      }
       errores.push(`${chat_id}: ${e.response?.data?.description || e.message}`);
     }
   }
@@ -94,19 +117,52 @@ async function enviarTelegram(texto) {
   if (errores.length) console.error('[notif] algunos chats fallaron:', errores.join(' | '));
 }
 
-// Arma el mensaje a partir de la orden y el envío de ML.
-function armarMensaje(orden, envio) {
+// ---- Texto para el mensajero (lo que el dueño manda por WhatsApp con la foto de la etiqueta) ----
+// Unidades FÍSICAS: un pack x2 vendido 1 vez son 2 collares. El tamaño del pack sale de Costos
+// (un solo componente con cantidad N, la misma regla que el stock de familia). El nombre físico es
+// el SKU sin el sufijo -PACKn (COLLAR-TAG-GATOS-PACK2 → COLLAR-TAG-GATOS). Sin nombre ni dirección
+// del comprador.
+const unidadesTxt = u => `${u} ${u === 1 ? 'unidad' : 'unidades'}`;
+function productosDe(ordenes, mapa = {}) {
+  const out = [];
+  for (const o of ordenes) {
+    for (const it of o.order_items || []) {
+      const id = it.item?.id;
+      const info = (id && mapa[id]) || {};
+      const titulo = String(it.item?.title || '');
+      const sku = String(it.item?.seller_sku || info.sku || '').trim();
+      const factor = Math.max(1, Number(info.factor) || 1);
+      const cant = Math.max(1, Number(it.quantity) || 1);
+      // La variante solo si agrega algo que el título/SKU no dice ya.
+      const extra = (it.item?.variation_attributes || []).map(v => v.value_name).filter(Boolean)
+        .filter(v => !(titulo + ' ' + sku).toLowerCase().includes(String(v).toLowerCase()));
+      const base = sku ? (factor > 1 ? sku.replace(/[-_ ]?PACK\s*\d+$/i, '') || sku : sku) : titulo;
+      out.push({ cant, factor, unidades: cant * factor, fisico: base + (extra.length ? ` (${extra.join(', ')})` : ''), titulo });
+    }
+  }
+  return out;
+}
+function lineaMensajero(p) {
+  const pack = p.factor > 1 ? ` (van juntas, ${p.cant > 1 ? p.cant + ' packs' : 'pack'} x${p.factor})` : '';
+  return `${unidadesTxt(p.unidades)} de ${p.fisico}${pack}`;
+}
+function textoMensajero(productos) {
+  const l = productos.map(lineaMensajero);
+  if (l.length <= 1) return `Hola, tengo ${l[0] || ''}`.trim();
+  return `Hola, tengo para esta venta: ${l.slice(0, -1).join(', ')} y ${l[l.length - 1]}`;
+}
+
+// Arma el mensaje a partir de la orden (o las órdenes de un mismo envío) y el envío de ML.
+function armarMensaje(orden, envio, { ordenes = [orden], mapa = {} } = {}) {
   const tipo = tipoEnvio(envio?.logistic_type);
-  const items = (orden.order_items || []).map(it => {
-    const titulo = String(it.item?.title || '');
-    // La variante solo si agrega algo que el título no dice ya.
-    const extra = (it.item?.variation_attributes || []).map(v => v.value_name).filter(Boolean)
-      .filter(v => !titulo.toLowerCase().includes(String(v).toLowerCase()));
-    return `• ${esc(it.quantity)} × ${esc(titulo)}` + (extra.length ? ` (${esc(extra.join(', '))})` : '');
-  }).join('\n');
+  const productos = productosDe(ordenes, mapa);
+  const items = productos.map(p =>
+    `• <b>${esc(p.unidades)} u · ${esc(p.fisico)}</b>` + (p.factor > 1 ? ` (${p.cant > 1 ? esc(p.cant) + ' packs' : 'pack'} x${esc(p.factor)})` : '')
+    + (p.titulo && p.titulo !== p.fisico ? `\n   <i>${esc(p.titulo)}</i>` : '')).join('\n');
+  const total = ordenes.reduce((t, o) => t + (Number(o.total_amount) || 0), 0);
 
   const lineas = [
-    `${tipo === 'FLEX' ? '🛵' : '📦'} <b>Venta ${tipo}</b> — ${esc(fmtPesos.format(Number(orden.total_amount) || 0))}`,
+    `${tipo === 'FLEX' ? '🛵' : '📦'} <b>Venta ${tipo}</b>${tipo === 'FLEX' ? ' · despachar' : ''} — ${esc(fmtPesos.format(total))}`,
     items,
   ];
 
@@ -128,9 +184,26 @@ function armarMensaje(orden, envio) {
     || fecha(so.estimated_delivery_time?.date);
   if (limite) lineas.push(`⏰ Entregar antes de: <b>${esc(limite)}</b>`);
 
-  lineas.push('', `Orden ${esc(orden.id)}${orden.buyer?.nickname ? ' · ' + esc(orden.buyer.nickname) : ''}`);
-  lineas.push(`https://www.mercadolibre.com.ar/ventas/${esc(orden.pack_id || orden.id)}/detalle`);
+  if (tipo === 'FLEX' && productos.length) {
+    lineas.push('', 'Para el mensajero:', `<code>${esc(textoMensajero(productos))}</code>`);
+  }
+  const nro = String(orden.pack_id || orden.id);
+  lineas.push('', `Venta …${esc(nro.slice(-6))}` + (ordenes.length > 1 ? ` · ${ordenes.length} productos en un envío` : '')
+    + (orden.buyer?.nickname ? ' · ' + esc(orden.buyer.nickname) : ''));
   return lineas.join('\n');
+}
+
+function linkVenta(orden) {
+  return `https://www.mercadolibre.com.ar/ventas/${orden.pack_id || orden.id}/detalle`;
+}
+function botonesDe(orden, envio, { ordenes = [orden], mapa = {} } = {}) {
+  const b = { url: linkVenta(orden), urlEtiqueta: '🧾 Abrir venta y etiqueta' };
+  const productos = productosDe(ordenes, mapa);
+  if (tipoEnvio(envio?.logistic_type) === 'FLEX' && productos.length) {
+    b.copiar = textoMensajero(productos);
+    b.copiarEtiqueta = '📋 Copiar texto para el mensajero';
+  }
+  return b;
 }
 
 module.exports = (app) => {
@@ -165,31 +238,75 @@ module.exports = (app) => {
     // Red de seguridad: una orden de hace más de 3 días no es una venta nueva.
     const horas = (Date.now() - new Date(orden.date_created).getTime()) / 3600000;
     if (!forzar && horas > HORAS_VENTA_NUEVA) return { avisar: false, motivo: `orden de hace ${Math.round(horas)} h` };
-    return { avisar: true, orden, envio, mensaje: armarMensaje(orden, envio) };
+
+    // Carrito con varios productos (pack de ML): las órdenes que salen en el MISMO envío van en
+    // un solo mensaje, porque es una sola etiqueta. Si falla la consulta, sigue con esta orden sola.
+    let ordenes = [orden];
+    if (orden.pack_id && sid) {
+      try {
+        const pack = (await axios.get(`${c.API}/packs/${orden.pack_id}`, c.auth)).data || {};
+        for (const p of pack.orders || []) {
+          if (String(p.id) === String(orden.id)) continue;
+          const o = (await axios.get(`${c.API}/orders/${p.id}`, c.auth)).data;
+          if (o && (forzar || o.status === 'paid') && String(o.shipping?.id) === String(sid)) ordenes.push(o);
+        }
+      } catch (e) {
+        console.error(`[notif] orden ${ordenId}: no se pudo leer el carrito ${orden.pack_id}:`, e.response?.status || e.message);
+        ordenes = [orden];
+      }
+    }
+    const mapa = await productosPanel();
+    const opts = { ordenes, mapa };
+    return { avisar: true, orden, envio, ordenes, mensaje: armarMensaje(orden, envio, opts), botones: botonesDe(orden, envio, opts) };
+  }
+
+  // SKU y tamaño de pack de cada publicación, desde Costos (estado del panel). Se guarda 5 minutos.
+  let cacheProductos = { en: 0, mapa: {} };
+  async function productosPanel() {
+    if (Date.now() - cacheProductos.en < 5 * 60 * 1000) return cacheProductos.mapa;
+    const mapa = {};
+    try {
+      const g = await store.readKey('jopex_estado_panel');
+      const costos = JSON.parse((g && g.datos && g.datos.jopex_costos_productos) || '[]');
+      for (const c of costos) {
+        if (!c || !c.mlItemId) continue;
+        const comp = Array.isArray(c.componentes) && c.componentes.length === 1 ? c.componentes[0] : null;
+        mapa[c.mlItemId] = { sku: (c.sku || '').trim(), familia: (c.familia || '').trim(), factor: comp ? Math.max(1, Number(comp.cantidad) || 1) : 1 };
+      }
+      cacheProductos = { en: Date.now(), mapa };
+    } catch (e) {
+      console.error('[notif] no se pudieron leer los productos del panel:', e.message);
+    }
+    return mapa;
   }
 
   // Avisa una sola vez. La marca definitiva se pone DESPUÉS de que Telegram acepta el
   // mensaje: si el proceso se corta en el medio, el aviso no se pierde (en el peor caso
-  // se repite). El turno evita que el webhook y la búsqueda avisen a la vez.
+  // se repite). El turno evita que el webhook y la búsqueda avisen a la vez. El turno es
+  // por envío: las órdenes de un mismo carrito comparten etiqueta y van en un solo mensaje.
   const enviadas = new Set(); // por si Telegram aceptó el mensaje pero no se pudo guardar la marca
   async function yaAvisada(ordenId) {
     return enviadas.has(String(ordenId)) || store.estaMarcada(`jopex_avisada_${ordenId}`);
   }
-  async function avisarUnaVez(ordenId, mensaje) {
+  async function avisarUnaVez(ordenId, mensaje, { botones, ordenes, envioId } = {}) {
     if (await yaAvisada(ordenId)) return false;
-    const turno = `jopex_avisando_${ordenId}`;
+    const turno = `jopex_avisando_${envioId || ordenId}`;
     if (!(await store.marcarUnaVez(turno, TTL_AVISANDO))) return false;
     try {
       if (await yaAvisada(ordenId)) return false;
-      await enviarTelegram(mensaje);
-      enviadas.add(String(ordenId));
-      await store.marcarUnaVez(`jopex_avisada_${ordenId}`, TTL_AVISADA)
-        .catch(e => console.error(`[notif] orden ${ordenId}: avisada, pero no se pudo guardar la marca:`, e.message));
+      await enviarTelegram(mensaje, { botones });
+      const ids = [...new Set([String(ordenId), ...(ordenes || []).map(o => String(o.id))])];
+      for (const id of ids) {
+        enviadas.add(id);
+        await store.marcarUnaVez(`jopex_avisada_${id}`, TTL_AVISADA)
+          .catch(e => console.error(`[notif] orden ${id}: avisada, pero no se pudo guardar la marca:`, e.message));
+      }
       return true;
     } finally {
       await store.desmarcar(turno).catch(() => {});
     }
   }
+  const extrasDe = r => ({ botones: r.botones, ordenes: r.ordenes, envioId: r.envio?.id || r.orden?.shipping?.id });
 
   // ---- Búsqueda de ventas sin avisar ----
   const descartadas = new Set(); // ventas que ya se sabe que no van (no Flex, ya despachadas)
@@ -243,7 +360,7 @@ module.exports = (app) => {
           else {
             const min = Math.floor((ahora - creada) / 60000);
             const tarde = min >= MIN_ATRASO ? `⚠️ <b>Aviso atrasado</b>: la venta es del ${esc(fecha(o.date_created))}\n\n` : '';
-            resultado = (await avisarUnaVez(id, tarde + r.mensaje)) ? 'avisada' : 'la está avisando otro proceso';
+            resultado = (await avisarUnaVez(id, tarde + r.mensaje, extrasDe(r))) ? 'avisada' : 'la está avisando otro proceso';
             if (resultado === 'avisada') { out.avisadas++; console.log(`[notif] orden ${id}: avisada por la búsqueda`); }
           }
         }
@@ -313,7 +430,7 @@ module.exports = (app) => {
     if (!r.avisar) { console.log(`[notif] orden ${ordenId}: sin aviso (${r.motivo})`); return; }
 
     // Si Telegram falla, no queda marcada: la próxima búsqueda vuelve a probar.
-    if (await avisarUnaVez(ordenId, r.mensaje)) console.log(`[notif] orden ${ordenId}: avisada por Telegram`);
+    if (await avisarUnaVez(ordenId, r.mensaje, extrasDe(r))) console.log(`[notif] orden ${ordenId}: avisada por Telegram`);
   }
 
   // ---- Webhook público que llama Mercado Libre ----
@@ -395,11 +512,11 @@ module.exports = (app) => {
       }
       const r = await evaluarOrden(id, { forzar: true });
       if (req.query.enviar === '1') {
-        await enviarTelegram(r.mensaje);
+        await enviarTelegram(r.mensaje, { botones: r.botones });
         // La prueba cuenta como aviso: así ML no la vuelve a mandar más tarde.
-        await store.marcarUnaVez(`jopex_avisada_${r.orden.id}`, TTL_AVISADA).catch(() => {});
+        for (const o of r.ordenes || [r.orden]) await store.marcarUnaVez(`jopex_avisada_${o.id}`, TTL_AVISADA).catch(() => {});
       }
-      res.json({ tipo: tipoEnvio(r.envio?.logistic_type), enviado: req.query.enviar === '1', mensaje: r.mensaje });
+      res.json({ tipo: tipoEnvio(r.envio?.logistic_type), enviado: req.query.enviar === '1', mensaje: r.mensaje, botones: r.botones });
     } catch (e) {
       res.status(500).json({ error: e.response?.data || e.message });
     }

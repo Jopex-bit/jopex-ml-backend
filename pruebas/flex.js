@@ -26,13 +26,17 @@ const axios = {
     if (m) { if (M.fallaOrden === m[1]) throw err(503); return { data: M.ordenes.find((o) => String(o.id) === m[1]) }; }
     m = url.match(/\/shipments\/(\d+)$/);
     if (m) return { data: M.envios[m[1]] };
+    m = url.match(/\/packs\/(\d+)$/);
+    if (m) { if (M.fallaPack) throw err(500); return { data: { orders: M.ordenes.filter((o) => String(o.pack_id) === m[1]).map((o) => ({ id: o.id })) } }; }
     throw new Error('GET inesperado ' + url);
   },
   post: async (url, body) => {
     assert(url.startsWith('https://api.telegram.org/'), 'escritura inesperada: ' + url);
     if (M.alEnviar) await M.alEnviar();
     if (M.fallaTelegram) throw err(502);
+    if (M.rechazaBotones && body.reply_markup) throw err(400);
     M.mensajes.push(body.text);
+    M.cuerpos.push(body);
     return { data: {} };
   },
 };
@@ -49,7 +53,7 @@ const venta = (id, horas, o = {}) => {
 };
 // activaHace: horas desde que se activó la búsqueda (null = nunca corrió)
 function mundo(activaHace = 24) {
-  M = { ordenes: [], envios: {}, mensajes: [], gets: [], datos: {}, marcas: {}, guardados: 0 };
+  M = { ordenes: [], envios: {}, mensajes: [], cuerpos: [], gets: [], datos: {}, marcas: {}, guardados: 0 };
   if (activaHace !== null) M.datos.jopex_flex_busqueda_desde = { desde: new Date(Date.now() - activaHace * HORA).toISOString() };
   return reiniciar();
 }
@@ -187,6 +191,77 @@ const callar = async (f) => { const e = console.error, l = console.log; console.
     await a.procesarNotificacion({ topic: 'orders_v2', user_id: 99, resource: '/orders/1' });
     await a.procesarNotificacion({ topic: 'questions', user_id: 5, resource: '/questions/1' });
     assert.strictEqual(M.mensajes.length, 0);
+  });
+  // ---- Texto para el mensajero, packs y carritos ----
+  const panelCon = (costos) => { M.datos.jopex_estado_panel = { datos: { jopex_costos_productos: JSON.stringify(costos) } }; };
+  const item = (id, sku, cant = 1, o = {}) => ({ quantity: cant, item: { id, title: 'Collar Gato Rastreador', seller_sku: sku, ...o } });
+  const copiado = (i = 0) => M.cuerpos[i].reply_markup.inline_keyboard[0][0].copy_text.text;
+  await prueba('el aviso trae el texto para el mensajero y los botones copiar y abrir venta', async () => {
+    const a = mundo(); panelCon([]);
+    venta(1, 0.1, { orden: { order_items: [item('MLA1', 'COLLAR-TAG-GATOS-GENERICO')] } });
+    await callar(() => a.buscarSinAvisar());
+    const b = M.cuerpos[0];
+    assert(b.text.includes('Hola, tengo 1 unidad de COLLAR-TAG-GATOS-GENERICO'), b.text);
+    const [[cop], [abrir]] = b.reply_markup.inline_keyboard;
+    assert.strictEqual(cop.copy_text.text, 'Hola, tengo 1 unidad de COLLAR-TAG-GATOS-GENERICO');
+    assert(abrir.url.endsWith('/ventas/1/detalle'));
+  });
+  await prueba('un pack x2 cuenta 2 unidades físicas con el SKU sin -PACK2', async () => {
+    const a = mundo();
+    panelCon([{ mlItemId: 'MLA2', sku: 'COLLAR-TAG-GATOS-PACK2', componentes: [{ cantidad: '2' }] }]);
+    venta(1, 0.1, { orden: { order_items: [item('MLA2', 'COLLAR-TAG-GATOS-PACK2')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(copiado(), 'Hola, tengo 2 unidades de COLLAR-TAG-GATOS (van juntas, pack x2)');
+  });
+  await prueba('dos packs x3 en la misma venta son 6 unidades (SKU tomado de Costos)', async () => {
+    const a = mundo();
+    panelCon([{ mlItemId: 'MLA3', sku: 'COLLAR-TAG-GATOS-PACK3', componentes: [{ cantidad: '3' }] }]);
+    venta(1, 0.1, { orden: { order_items: [item('MLA3', '', 2)] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(copiado(), 'Hola, tengo 6 unidades de COLLAR-TAG-GATOS (van juntas, 2 packs x3)');
+  });
+  await prueba('un carrito con dos productos en un mismo envío manda UN mensaje y marca las dos órdenes', async () => {
+    const a = mundo(); panelCon([]);
+    venta(1, 0.1, { orden: { pack_id: 900, order_items: [item('MLA1', 'COLLAR-TAG-GATOS-GENERICO', 2)] } });
+    venta(2, 0.1, { orden: { pack_id: 900, shipping: { id: 1 }, order_items: [item('MLB', 'BANDAS-ELASTICAS-100G')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(M.mensajes.length, 1);
+    assert.strictEqual(copiado(), 'Hola, tengo para esta venta: 2 unidades de COLLAR-TAG-GATOS-GENERICO y 1 unidad de BANDAS-ELASTICAS-100G');
+    assert(M.marcas.jopex_avisada_1 && M.marcas.jopex_avisada_2);
+    assert(M.cuerpos[0].reply_markup.inline_keyboard[1][0].url.endsWith('/ventas/900/detalle'));
+  });
+  await prueba('una orden del carrito con OTRO envío no se junta', async () => {
+    const a = mundo(); panelCon([]);
+    venta(1, 0.1, { orden: { pack_id: 900, order_items: [item('MLA1', 'A')] } });
+    venta(2, 0.1, { orden: { pack_id: 900, order_items: [item('MLB', 'B')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(M.mensajes.length, 2);
+  });
+  await prueba('si no puede leer el carrito, avisa igual con su orden', async () => {
+    const a = mundo(); panelCon([]); M.fallaPack = true;
+    venta(1, 0.1, { orden: { pack_id: 900, order_items: [item('MLA1', 'X')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(M.mensajes.length, 1);
+  });
+  await prueba('si Telegram rechaza los botones, el aviso sale igual sin botones y con el link', async () => {
+    const a = mundo(); panelCon([]); M.rechazaBotones = true;
+    venta(1, 0.1, { orden: { order_items: [item('MLA1', 'X')] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(M.mensajes.length, 1);
+    assert(!M.cuerpos[0].reply_markup && M.mensajes[0].includes('/ventas/1/detalle'));
+  });
+  await prueba('sin datos del panel, usa el título si no hay SKU', async () => {
+    const a = mundo();
+    venta(1, 0.1, { orden: { order_items: [{ quantity: 1, item: { id: 'MLZ', title: 'Pala sanitaria' } }] } });
+    await callar(() => a.buscarSinAvisar());
+    assert.strictEqual(copiado(), 'Hola, tengo 1 unidad de Pala sanitaria');
+  });
+  await prueba('el texto copiado no pasa el límite de 256 caracteres y no tiene datos del comprador', async () => {
+    const a = mundo(); panelCon([]);
+    venta(1, 0.1, { orden: { order_items: Array.from({ length: 12 }, (_, i) => item('M' + i, 'PRODUCTO-CON-NOMBRE-LARGO-' + i)) } });
+    await callar(() => a.buscarSinAvisar());
+    assert(copiado().length <= 256);
+    assert(!/SECRET/.test(copiado()));
   });
   console.log('\n' + n + ' pruebas OK');
 })().catch((e) => { console.error('FALLÓ', e); process.exit(1); });
