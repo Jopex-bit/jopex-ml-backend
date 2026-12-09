@@ -1707,7 +1707,7 @@ function nivelMargen(margenPct, p) {
 function colorSemaforo(margenPct, p) {
   if (margenPct == null || isNaN(margenPct)) return undefined;
   const nv = nivelMargen(margenPct, p || {});
-  return !nv ? 'var(--accent, #22c55e)' : nv.nivel === 'red' ? 'var(--danger, #ef4444)' : '#f59e0b';
+  return !nv ? 'var(--lime, #3ddc3c)' : nv.nivel === 'red' ? 'var(--red-glow, #ff4d5e)' : 'var(--amber-glow, #f5a623)';
 }
 // Precio al que se vende HOY una publicación: la promo vigente o, si no hay, el publicado.
 function precioFinalDe(m) {
@@ -8088,6 +8088,51 @@ function envImporte(v) {
 }
 const envHoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
 
+// ---- Texto para el mensajero (Novaflex) ----
+// La misma regla que el aviso de Telegram (routes/notificaciones.js, textoMensajero): unidades
+// físicas (pack xN según Costos: un solo componente con cantidad N), SKU sin el sufijo -PACKn y
+// nada del comprador. Si se cambia una, cambiar la otra (lo controla la prueba del panel).
+function envFactoresSku() {
+  const m = {};
+  try {
+    JSON.parse(window.localStorage.getItem('jopex_costos_productos') || '[]').forEach(c => {
+      const sku = ((c && c.sku) || '').trim();
+      if (!sku) return;
+      const comp = Array.isArray(c.componentes) && c.componentes.length === 1 ? c.componentes[0] : null;
+      const f = comp ? Math.max(1, Number(comp.cantidad) || 1) : 1;
+      if (!m[sku] || f > m[sku]) m[sku] = f;
+    });
+  } catch (e) {}
+  return m;
+}
+function envTextoMensajero(productos, factores) {
+  const l = (productos || []).map(p => {
+    const sku = String(p.sku || '').trim();
+    const factor = Math.max(1, Number((factores || {})[sku]) || 1);
+    const cant = Math.max(1, Number(p.cant) || 1);
+    const u = cant * factor;
+    const fisico = sku ? (factor > 1 ? sku.replace(/[-_ ]?PACK\s*\d+$/i, '') || sku : sku) : String(p.titulo || '');
+    return u + ' ' + (u === 1 ? 'unidad' : 'unidades') + ' de ' + fisico + (factor > 1 ? ' (van juntas, ' + (cant > 1 ? cant + ' packs' : 'pack') + ' x' + factor + ')' : '');
+  });
+  if (l.length <= 1) return ('Hola, tengo ' + (l[0] || '')).trim();
+  return 'Hola, tengo para esta venta: ' + l.slice(0, -1).join(', ') + ' y ' + l[l.length - 1];
+}
+function envCopiar(texto) {
+  try { if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(texto); } catch (e) {}
+  const t = document.createElement('textarea');
+  t.value = texto; document.body.appendChild(t); t.select();
+  try { document.execCommand('copy'); } catch (e) {}
+  t.remove();
+  return Promise.resolve();
+}
+function EnvCopiarBtn({ texto, etiqueta }) {
+  const [ok, setOk] = React.useState(false);
+  return React.createElement('button', {
+    type: 'button', className: 'env-copiar' + (ok ? ' env-copiar-ok' : ''), title: texto,
+    onClick: ev => { ev.stopPropagation(); Promise.resolve(envCopiar(texto)).catch(() => {}).then(() => { setOk(true); setTimeout(() => setOk(false), 1500); }); }
+  }, ok ? '✓ Copiado' : (etiqueta || 'Copiar'));
+}
+
 function CostosEnvioPanel(props) {
   const h = React.createElement;
   const prev = !!(props && props.modo === 'prevision');
@@ -8105,6 +8150,8 @@ function CostosEnvioPanel(props) {
   const [form, setForm] = React.useState(null);
   const [abierto, setAbierto] = React.useState(null);
   const [aviso, setAviso] = React.useState('');
+  const [editZona, setEditZona] = React.useState({});     // envíos con el desplegable de zona abierto
+  const [semAbiertas, setSemAbiertas] = React.useState({}); // semanas ya liquidadas que se abrieron
   React.useEffect(() => { try { window.localStorage.setItem('jopex_novaflex_cobros', JSON.stringify(cobros)); } catch (e) {} }, [cobros]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_desde', JSON.stringify(desde)); } catch (e) {} }, [desde]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_cp_zonas', JSON.stringify(cpZonas)); } catch (e) {} }, [cpZonas]);
@@ -8307,32 +8354,71 @@ function CostosEnvioPanel(props) {
     h('div', { className: 'kpi-label' }, label), h('div', { className: 'kpi-value' }, valor), sub != null && h('div', { className: 'kpi-sub' }, sub));
   const bloque = (titulo, ...hijos) => h('section', { className: 'hoy-bloque' }, h('div', { className: 'hoy-bloque-head' }, h('h2', null, titulo)), ...hijos);
 
+  // Número de venta corto (últimos 6) con el link a ML y el botón para copiar el número entero.
+  const nroVenta = e => String(e.pack || e.ordenes[0]);
+  const ventaCorta = e => h('span', { style: { whiteSpace: 'nowrap' } },
+    h('a', { href: 'https://www.mercadolibre.com.ar/ventas/' + nroVenta(e) + '/detalle', target: '_blank', rel: 'noopener noreferrer', title: 'Venta #' + nroVenta(e) }, '…' + nroVenta(e).slice(-6)),
+    h(EnvCopiarBtn, { texto: nroVenta(e), etiqueta: 'Copiar n.º' }));
+  // Zona como texto; el desplegable aparece solo para corregirla (o si falta).
+  const zonaCelda = f => {
+    const sid = String(f.e.envio_id);
+    if (!f.zona || editZona[sid]) return h('span', null, selZona(f), f.zona && h('button', { type: 'button', className: 'env-zona-btn', onClick: () => setEditZona(z => { const n = { ...z }; delete n[sid]; return n; }) }, 'listo'));
+    return h('span', { title: 'Zona según ' + f.fuente + (f.e.cp ? ' · CP ' + envCp(f.e.cp) : '') }, f.zona,
+      h('button', { type: 'button', className: 'env-zona-btn', title: 'Corregir la zona', onClick: () => setEditZona(z => ({ ...z, [sid]: true })) }, '✎'));
+  };
+  // Estado del pago de cada envío: punto de color + texto corto.
+  const estadoCobro = f => {
+    const sid = String(f.e.envio_id), t = cobroT[sid], e = cobroE[sid];
+    if (f.total == null) return h('span', null, h('span', { className: 'hoy-punto hoy-punto-red' }), 'Falta zona');
+    if (t && e) return h('span', { title: t.id === e.id ? 'Liquidado el ' + envDM(t.fecha) : 'Envío ' + envDM(t.fecha) + ' · empaquetado ' + envDM(e.fecha) }, h('span', { className: 'hoy-punto hoy-punto-green' }), 'Pagado ' + envDM((t.fecha > e.fecha ? t : e).fecha));
+    if (t || e) return h('span', { title: (t ? 'Envío liquidado el ' + envDM(t.fecha) : 'Empaquetado liquidado el ' + envDM(e.fecha)) }, h('span', { className: 'hoy-punto hoy-punto-amber' }), t ? 'Falta empaq.' : 'Falta envío');
+    return h('span', null, h('span', { className: 'hoy-punto hoy-punto-amber' }), 'Pendiente');
+  };
+  const semanaPagada = s => s.filas.every(f => cobroT[String(f.e.envio_id)] && cobroE[String(f.e.envio_id)]);
+
   const tablaPagar = h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
-    h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Localidad', 'CP', 'Zona', 'Dato', 'Tarifa', 'Empaquetado', 'A pagar'].map(c => h('th', { key: c }, c)))),
+    h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Localidad', 'Zona', 'A pagar', 'Estado'].map(c => h('th', { key: c }, c)))),
     h('tbody', null, semanas.flatMap(s => {
       const sub = s.filas.reduce((t, f) => t + (f.total || 0), 0);
       const faltan = s.filas.filter(f => f.total == null).length;
+      const pagada = semanaPagada(s);
+      const abierta = !pagada || semAbiertas[s.lunes];
+      const titulo = (pagada ? (abierta ? '▾ ' : '▸ ') : '') + 'Semana del ' + envDM(s.lunes) + ' al ' + envDM(envSumar(s.lunes, 6)) + ' · ' + s.filas.length + ' envío(s)' + (faltan ? ' · ' + faltan + ' sin zona' : '') + (pagada ? ' · liquidada' : '');
+      const filaSemana = h('tr', { key: 'sem' + s.lunes, className: 'env-subtotal' + (pagada ? ' env-sem-plegada' : ''), onClick: pagada ? () => setSemAbiertas(a => ({ ...a, [s.lunes]: !a[s.lunes] })) : undefined },
+        h('td', { colSpan: 4 }, titulo),
+        h('td', { className: 'num' }, money(sub)),
+        h('td', null, pagada ? h('span', null, h('span', { className: 'hoy-punto hoy-punto-green' }), 'Pagada') : ''));
       return [
-        ...s.filas.map(f => h('tr', { key: f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
+        ...(abierta ? s.filas.map(f => h('tr', { key: f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
           h('td', null, envDM(f.e.dia_entrega)),
-          h('td', null, linkVenta(f.e)),
+          h('td', null, ventaCorta(f.e)),
           h('td', null, (f.e.localidad || '—') + (f.e.barrio && envNorm(f.e.barrio) !== envNorm(f.e.localidad) ? ' · ' + f.e.barrio : '')),
-          h('td', null, envCp(f.e.cp) || '—'),
-          h('td', null, selZona(f)),
-          h('td', { className: 'muted' }, f.fuente),
-          h('td', { className: 'num' }, f.tarifa != null ? money(f.tarifa) : '—'),
-          h('td', { className: 'num' }, f.total != null ? money(NOVAFLEX_EMPAQUETADO) : '—'),
-          h('td', { className: 'num' }, f.total != null ? h('strong', null, money(f.total)) : 'falta zona',
-            marcaCobro(f)))),
-        h('tr', { key: 'sem' + s.lunes, className: 'env-subtotal' },
-          h('td', { colSpan: 6 }, 'Semana del ' + envDM(s.lunes) + ' al ' + envDM(envSumar(s.lunes, 6)) + ' · ' + s.filas.length + ' envío(s)' + (faltan ? ' · ' + faltan + ' sin zona' : '')),
-          h('td', { colSpan: 2 }, ''),
-          h('td', { className: 'num' }, money(sub)))
+          h('td', null, zonaCelda(f)),
+          h('td', { className: 'num', title: f.tarifa != null ? 'Tarifa ' + money(f.tarifa) + ' + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) : '' }, f.total != null ? h('strong', null, money(f.total)) : '—'),
+          h('td', null, estadoCobro(f)))) : []),
+        filaSemana
       ];
     }), entregados.length > 0 && h('tr', { className: 'env-total' },
-      h('td', { colSpan: 6 }, 'Total a pagar a Novaflex · ' + conZona + ' envío(s)'),
-      h('td', { colSpan: 2 }, ''),
-      h('td', { className: 'num' }, money(aPagar))))));
+      h('td', { colSpan: 4 }, 'Total a pagar a Novaflex · ' + conZona + ' envío(s)'),
+      h('td', { className: 'num' }, money(aPagar)),
+      h('td', null, '')))));
+
+  // ---- Para despachar hoy: ventas Flex pagadas que todavía no salieron ----
+  const factores = envFactoresSku();
+  const ESTADOS_DESPACHAR = ['ready_to_ship', 'handling', 'pending'];
+  const porDespachar = otros.filter(f => ESTADOS_DESPACHAR.includes(f.e.estado) && !(f.e.estados_orden || []).every(x => x === 'cancelled'))
+    .sort((a, b) => String(a.e.fecha_venta).localeCompare(String(b.e.fecha_venta)));
+  const cancelados = otros.filter(f => !porDespachar.includes(f) && (f.e.estado === 'cancelled' || (f.e.estados_orden || []).every(x => x === 'cancelled')));
+  const enCurso = otros.filter(f => !porDespachar.includes(f) && !cancelados.includes(f));
+  const textoDe = f => envTextoMensajero(f.e.productos, factores);
+  const tablaDespachar = h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla env-despachar' },
+    h('thead', null, h('tr', null, ['Venta', 'Para el mensajero', 'Destino', 'Estado', ''].map((c, i) => h('th', { key: i }, c)))),
+    h('tbody', null, porDespachar.map(f => h('tr', { key: 'd' + f.e.envio_id },
+      h('td', null, ventaCorta(f.e), h('div', { className: 'muted', style: { fontSize: 11 } }, envDM(f.e.dia_venta))),
+      h('td', null, h('span', { className: 'env-texto-mensajero' }, textoDe(f))),
+      h('td', null, (f.e.localidad || '—') + (f.zona ? ' · ' + f.zona : '')),
+      h('td', null, ENV_ESTADOS[f.e.estado] || f.e.estado || '—'),
+      h('td', null, h(EnvCopiarBtn, { texto: textoDe(f), etiqueta: 'Copiar texto' })))))));
 
   const tablaCredito = h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
     h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Precio de venta', 'Concepto', 'Dato', 'Acreditado'].map(c => h('th', { key: c }, c)))),
@@ -8347,10 +8433,10 @@ function CostosEnvioPanel(props) {
       h('td', { colSpan: 5 }, 'Total acreditado por Mercado Libre'),
       h('td', { className: 'num' }, money(acreditado))))));
 
-  const tablaOtros = otros.length > 0 && h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
+  const tablaOtros = lista => lista.length > 0 && h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
     h('thead', null, h('tr', null, ['Venta', 'Fecha de venta', 'Estado', 'Localidad', 'Zona', 'Tarifa + empaquetado'].map(c => h('th', { key: c }, c)))),
-    h('tbody', null, otros.map(f => h('tr', { key: 'o' + f.e.envio_id },
-      h('td', null, linkVenta(f.e)),
+    h('tbody', null, lista.map(f => h('tr', { key: 'o' + f.e.envio_id },
+      h('td', null, ventaCorta(f.e)),
       h('td', null, envDM(f.e.dia_venta)),
       h('td', null, ENV_ESTADOS[f.e.estado] || f.e.estado || '—'),
       h('td', null, f.e.localidad || '—'),
@@ -8372,21 +8458,25 @@ function CostosEnvioPanel(props) {
   };
 
   return h('div', { className: 'module-panel hoy-panel' },
-    h('div', { className: 'module-header' }, h('h1', null, prev ? 'Previsión Flex' : 'Costos de envío'), h('p', null, prev ? MODULE_DESC.prevision_flex : MODULE_DESC.envios)),
+    h('div', { className: 'module-header' }, h('h1', null, prev ? 'Flex' : 'Costos de envío'), !prev && h('p', null, MODULE_DESC.envios)),
     h('div', { className: 'hoy-barra' },
       h('div', { className: 'env-desde' }, h('label', null, 'Desde ', h('input', { type: 'date', value: desde, onChange: ev => ev.target.value && setDesde(ev.target.value) }))),
       h('div', { className: 'dash-acciones' },
         data && h('span', { className: 'muted dash-actualizado' }, 'Actualizado ' + fechaHoraCorta(data.generado_en)),
         h('button', { type: 'button', className: 'add-btn sync-btn', disabled: cargando, onClick: cargar }, cargando ? 'Actualizando…' : 'Actualizar'))),
     error && h('div', { className: 'competencia-error' }, error),
-    h('div', { className: 'data-note' }, 'Tarifas Novaflex (sin IVA) desde el 07/12/2026: ' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS[z])).join(' · ') + ' · + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) + ' por envío. Las ventas anteriores al 07/12 usan la lista previa (' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS_HIST[1].tarifas[z])).join(' · ') + '). Se cuentan los envíos entregados, agrupados por semana (lunes a domingo) según la fecha de entrega.'),
     !data && !error && h('div', { className: 'sub-empty' }, cargando ? 'Trayendo tus envíos Flex de Mercado Libre…' : 'Sin datos todavía.'),
+    data && prev && bloque('Para despachar' + (porDespachar.length ? ' (' + porDespachar.length + ')' : ''),
+      porDespachar.length ? tablaDespachar : h('div', { className: 'sub-empty' }, 'No hay ventas Flex esperando despacho.'),
+      porDespachar.length > 0 && h('div', { className: 'muted hoy-nota' }, '"Copiar texto" copia el mensaje para el mensajero (SKU y unidades, sin datos del comprador): pegalo como pie de foto de la etiqueta. Es el mismo texto que trae el aviso de Telegram.')),
     data && prev && h('div', { className: 'kpi-row dash-kpis' },
       kpi('Costo Flex según el panel', money(aPagar), entregados.length + ' envío(s) entregado(s) desde el ' + envDM(desde) + ': tarifa por zona + empaquetado', sinZona.length ? 'red' : 'blue'),
       kpi('Liquidado por Novaflex', money(totCobrado), cobros.length + ' liquidación(es) cargada(s)' + (ultimoCobro ? ' · última ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
       kpi('Saldo a pagar (previsión)', money(proximo), 'envíos ' + money(proxTarifa) + ' + empaquetado ' + money(proxEmpaq) + ' · ' + pend.length + ' pedido(s) sin liquidar' + (pendSinZona ? ' · ' + pendSinZona + ' sin zona' : ''), pendSinZona ? 'red' : 'amber'),
       kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar: se suman al entregarse', 'blue')),
-    data && prev && bloque('Protocolo de control de cada liquidación',
+    h('details', { className: 'env-plegable' }, h('summary', null, 'Tarifas vigentes de Novaflex'),
+      h('div', { className: 'lineas-hint' }, 'Sin IVA, desde el 07/12/2026: ' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS[z])).join(' · ') + ' · + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) + ' por envío. Las ventas anteriores al 07/12 usan la lista previa (' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS_HIST[1].tarifas[z])).join(' · ') + '). Se cuentan los envíos entregados, agrupados por semana (lunes a domingo) según la fecha de entrega.')),
+    data && prev && h('details', { className: 'env-plegable' }, h('summary', null, 'Protocolo de control de cada liquidación (6 pasos)'),
       h('ol', { className: 'lineas-hint', style: { paddingLeft: 20, margin: 0 } },
         h('li', null, 'Tocá Actualizar: el panel trae de Mercado Libre todas las ventas Flex desde el ' + envDM(desde) + ' (Novaflex hace todas las entregas Flex).'),
         h('li', null, 'Revisá que ningún envío diga "falta zona". La zona sale del mapa de Novaflex (CABA, Cordón 1, 2 y 3) por código postal y localidad; La Matanza se divide por localidad (norte Cordón 1, sur Cordón 2).'),
@@ -8406,7 +8496,8 @@ function CostosEnvioPanel(props) {
         kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar', 'blue'),
         kpi('Cobrado por Novaflex', money(totCobrado), cobros.length + ' cobro(s) registrado(s)' + (ultimoCobro ? ' · último ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
         kpi('Diferencia con lo estimado', cobros.length ? textoDif(totCobrado - totEstimadoCobros) : '—', cobros.length ? 'cobrado ' + money(totCobrado) + ' contra estimado ' + money(totEstimadoCobros) : 'cargá el primer cobro abajo', !cobros.length || Math.abs(totCobrado - totEstimadoCobros) < 1 ? 'green' : 'red')),
-      h('p', { className: 'lineas-hint' }, 'Novaflex cobra por separado el envío (tarifa de la zona) y el empaquetado, y no siempre en la misma liquidación. Por cada cobro cargá los renglones de su reporte (concepto, período, cantidad e importe) y tocá "Marcar según los renglones": el panel marca los pedidos de esos períodos y controla cada renglón. Lo que todavía no cobró de cada pedido entregado forma el próximo cobro estimado.'),
+      h('details', { className: 'env-plegable' }, h('summary', null, 'Cómo se cargan las liquidaciones'),
+        h('p', { className: 'lineas-hint' }, 'Novaflex cobra por separado el envío (tarifa de la zona) y el empaquetado, y no siempre en la misma liquidación. Por cada cobro cargá los renglones de su reporte (concepto, período, cantidad e importe) y tocá "Marcar según los renglones": el panel marca los pedidos de esos períodos y controla cada renglón. Lo que todavía no cobró de cada pedido entregado forma el próximo cobro estimado.')),
       aviso && h('div', { className: 'data-note', style: { borderColor: 'var(--amber-glow)' } }, aviso),
       !form && h('button', { type: 'button', className: 'add-btn', onClick: () => { setForm(formVacio()); setAviso(''); } }, '+ Cargar un cobro de Novaflex'),
       form && h('div', { className: 'data-note' },
@@ -8514,7 +8605,8 @@ function CostosEnvioPanel(props) {
     data && bloque('Lo que tenés que pagarle a Novaflex', entregados.length ? tablaPagar : h('div', { className: 'sub-empty' }, 'No hay envíos Flex entregados en el período.')),
     data && !prev && bloque('Lo que te acredita Mercado Libre', entregados.length ? tablaCredito : h('div', { className: 'sub-empty' }, 'Sin envíos entregados.'),
       h('p', { className: 'lineas-hint' }, 'Montos que informa Mercado Libre por cada envío: en ventas con envío gratis, la "Bonificación por envío" (hoy el 10% del valor de la zona); en ventas por debajo del umbral, lo que pagó el comprador por el envío, que ML te acredita. Tocá el número de venta para ver el detalle en Mercado Libre.')),
-    data && otros.length > 0 && bloque('En curso, no entregados o cancelados (todavía no se suman)', tablaOtros),
+    data && enCurso.length > 0 && bloque('En camino o no entregados (todavía no se suman)', tablaOtros(enCurso)),
+    data && cancelados.length > 0 && h('details', { className: 'env-plegable' }, h('summary', null, 'Cancelados (' + cancelados.length + ')'), tablaOtros(cancelados)),
     data && !prev && h('section', { className: 'hoy-bloque' },
       h('div', { className: 'hoy-bloque-head', style: { cursor: 'pointer' }, onClick: () => setVerTabla(v => !v) },
         h('h2', null, (verTabla ? '▾ ' : '▸ ') + 'Tabla de códigos postales (' + cpLista.length + ')')),
@@ -9100,7 +9192,7 @@ function JopexPanel() {
       { key: '__tn', especial: true, label: 'Precios Tienda Nube', activo: active === 'tiendanube', onClick: () => irPantalla('tiendanube') },
       ...lista('costos', subCostos)
     ];
-    if (g === 'stock') { const l = lista('stock', subStock); return [l[0], { key: '__prevflex', especial: true, label: 'Previsión Flex', activo: active === 'prevision_flex', onClick: () => irPantalla('prevision_flex') }, ...l.slice(1)]; }
+    if (g === 'stock') { const l = lista('stock', subStock); return [l[0], { key: '__prevflex', especial: true, label: 'Flex: despachos y Novaflex', activo: active === 'prevision_flex', onClick: () => irPantalla('prevision_flex') }, ...l.slice(1)]; }
     if (g === 'ads') return [
       { key: '__res', especial: true, label: 'Resultados por período', activo: active === 'ads_resultados', onClick: () => irPantalla('ads_resultados') },
       ...lista('ads', subAds)
@@ -9811,6 +9903,17 @@ function JopexPanel() {
         .hoy-punto-red { background: #ff5c5c; } .hoy-punto-amber { background: #f5c542; } .hoy-punto-green { background: #3ddc3c; }
         .hoy-nota { font-size: 12px; margin-top: 8px; }
         .hoy-aviso { background: rgba(245, 197, 66, 0.1); border: 1px solid rgba(245, 197, 66, 0.4); color: #f5c542; border-radius: 10px; padding: 8px 12px; font-size: 13px; margin-bottom: 8px; }
+        .env-plegable { margin: 6px 0 10px; font-size: 13px; }
+        .env-plegable > summary { cursor: pointer; color: var(--text-secondary, #aab); user-select: none; }
+        .env-plegable > summary:hover { color: var(--text-primary, #fff); }
+        .env-plegable[open] > summary { margin-bottom: 6px; }
+        .env-copiar { background: none; border: 1px solid rgba(255,255,255,0.15); color: inherit; border-radius: 6px; padding: 2px 8px; margin-left: 6px; font-size: 12px; cursor: pointer; }
+        .env-copiar:hover { border-color: var(--lime, #3ddc3c); }
+        .env-copiar-ok { border-color: var(--lime, #3ddc3c); color: var(--lime, #3ddc3c); }
+        .env-zona-btn { background: none; border: none; color: var(--text-secondary, #aab); cursor: pointer; font-size: 12px; padding: 0 4px; }
+        .env-despachar td { font-size: 14px; }
+        .env-sem-plegada { cursor: pointer; }
+        .env-texto-mensajero { font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; color: var(--text-secondary, #aab); }
         @media (max-width: 700px) { .hoy-fila { flex-direction: column; gap: 3px; } .hoy-fila-der { text-align: left; } }
         .dash-periodos { display: flex; gap: 6px; flex-wrap: wrap; }
         .dash-chip { font-size: 12.5px; padding: 5px 11px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.15); background: transparent; color: var(--text-secondary, #9aa4b2); cursor: pointer; }

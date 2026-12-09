@@ -525,3 +525,6 @@ module.exports = (app) => {
   return { webhook, api, enviarTelegram, programar, buscarSinAvisar, correrBusqueda, procesarNotificacion };
 };
 module.exports.esc = esc; // lo usa el bot de preguntas
+// Para las pruebas: el panel (bandeja "Para despachar") arma el mismo texto con la misma regla.
+module.exports.textoMensajero = textoMensajero;
+module.exports.productosDe = productosDe;
