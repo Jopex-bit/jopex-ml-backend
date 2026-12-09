@@ -1677,9 +1677,15 @@ function netoConPrecio(precio, m, costo, tasasCuotas, iibbPct, conf) {
   const margen = deposito - costo;
   return { precio, cargoPct, comVar, fijo, finPct, fin, envio, iibb, deposito, costo, margen, margenPct: precio > 0 ? margen / precio * 100 : 0 };
 }
-// ---------- Alerta de margen mínimo (por SKU, con el precio de la promo vigente) ----------
-// Mínimo aceptable: el que cargues en el SKU o, si está vacío, la mitad del margen deseado.
-// Rojo si con la promo el margen es negativo; amarillo si queda entre 0 y el mínimo.
+// ---------- Alerta de margen mínimo (por SKU, con el precio FINAL: promo vigente o publicado) ----------
+// Pisos decididos por el dueño (auditoría UX 08/12/2026), sobre el precio final:
+//   Margen de salida (precio − cargo ML − cuotas − envío − costo): piso 25 %, "bien" desde 30 %.
+//   Margen real (además fletes al depósito, almacenamiento Full, IIBB y publicidad): piso 20 %.
+// Semáforo de salida: rojo < 25 % (Bajo el piso) · amarillo 25 % a 30 % (Cerca del piso) · verde ≥ 30 %.
+// Si el SKU tiene un mínimo propio cargado a mano, manda ese (y "cerca" son 5 puntos arriba).
+const PISO_SALIDA = 25;
+const MARGEN_BIEN = 30;
+const PISO_REAL = 20;
 function leerTasasCuotas() {
   try { const s = window.localStorage.getItem('jopex_tasas_cuotas'); return s ? { ...TASAS_CUOTAS_DEFAULT, ...JSON.parse(s) } : { ...TASAS_CUOTAS_DEFAULT }; }
   catch (e) { return { ...TASAS_CUOTAS_DEFAULT }; }
@@ -1687,13 +1693,28 @@ function leerTasasCuotas() {
 function margenMinimoDe(p) {
   const v = p && p.mgMinimo;
   if (v !== '' && v != null && !isNaN(v)) return Number(v);
-  return (Number(p && p.mgUtilidad) || 0) / 2;
+  return PISO_SALIDA;
 }
+// null = bien (verde). Las palabras van siempre junto al color.
 function nivelMargen(margenPct, p) {
   const minimo = margenMinimoDe(p);
-  if (!(margenPct > 0)) return { nivel: 'red', minimo };
-  if (margenPct < minimo) return { nivel: 'amber', minimo };
+  const bien = minimo === PISO_SALIDA ? MARGEN_BIEN : minimo + (MARGEN_BIEN - PISO_SALIDA);
+  if (!(margenPct >= minimo)) return { nivel: 'red', minimo, bien, palabra: 'Bajo el piso' };
+  if (margenPct < bien) return { nivel: 'amber', minimo, bien, palabra: 'Cerca del piso' };
   return null;
+}
+// Color de un margen de salida con el mismo semáforo (verde = bien).
+function colorSemaforo(margenPct, p) {
+  if (margenPct == null || isNaN(margenPct)) return undefined;
+  const nv = nivelMargen(margenPct, p || {});
+  return !nv ? 'var(--accent, #22c55e)' : nv.nivel === 'red' ? 'var(--danger, #ef4444)' : '#f59e0b';
+}
+// Precio al que se vende HOY una publicación: la promo vigente o, si no hay, el publicado.
+function precioFinalDe(m) {
+  const pv = promoVigente(m);
+  if (pv) return { precio: Number(pv.precio), promo: pv };
+  const pub = Number(m && m.precioML);
+  return pub > 0 ? { precio: pub, promo: null } : null;
 }
 // Alerta de un SKU a partir de sus publicaciones (con el costo ya resuelto en cada una).
 function alertaMargenSku(g, tasasCuotas) {
@@ -1701,25 +1722,25 @@ function alertaMargenSku(g, tasasCuotas) {
   const tres = g.miembros.length === 3;
   const lineas = [];
   g.miembros.forEach((m, i) => {
-    const pv = promoVigente(m);
+    const pf = precioFinalDe(m);
     const costo = Number(m.valorAdquisicion);
-    if (!pv || !(costo > 0)) return;
+    if (!pf || !(costo > 0)) return;
     const cond = tres ? CONDICIONES_SKU[i] : null;
     const pe = { ...m, cuotas: cond ? cond.cuotas : cuotasDe(m) };
-    const mp = margenConPrecio(Number(pv.precio), pe, costo, tasas);
+    const mp = margenConPrecio(pf.precio, pe, costo, tasas);
     const nv = nivelMargen(mp.margenPct, m);
-    if (nv) lineas.push({ nivel: nv.nivel, cond: cond ? cond.label : '', precio: Number(pv.precio), margenPct: mp.margenPct, minimo: nv.minimo });
+    if (nv) lineas.push({ nivel: nv.nivel, palabra: nv.palabra, cond: cond ? cond.label : '', precio: pf.precio, conPromo: !!pf.promo, margenPct: mp.margenPct, minimo: nv.minimo });
   });
   if (!lineas.length) return null;
   return { nivel: lineas.some(l => l.nivel === 'red') ? 'red' : 'amber', lineas };
 }
-function AvisoMargenMinimo({ lineas, contexto = 'con la promo vigente' }) {
+function AvisoMargenMinimo({ lineas, contexto = 'con el precio final' }) {
   const h = React.createElement;
   if (!lineas || !lineas.length) return null;
   const rojo = lineas.some(l => l.nivel === 'red');
   return h('div', { className: 'aviso-margen ' + (rojo ? 'aviso-margen-rojo' : 'aviso-margen-amarillo') },
-    h('b', null, (rojo ? 'Margen negativo ' : 'Margen por debajo de tu mínimo ') + contexto),
-    lineas.map((l, i) => h('div', { key: i }, (l.cond ? l.cond + ': ' : '') + 'a ' + moneyDual(l.precio) + ' te queda ' + pct(l.margenPct) + ' (mínimo aceptable ' + pct(l.minimo) + ')')));
+    h('b', null, (rojo ? 'Bajo el piso ' : 'Cerca del piso ') + contexto),
+    lineas.map((l, i) => h('div', { key: i }, (l.cond ? l.cond + ': ' : '') + 'a ' + moneyDual(l.precio) + (l.conPromo === false ? ' (sin promo)' : '') + ' te queda ' + pct(l.margenPct) + ' de salida (piso ' + pct(l.minimo) + ')')));
 }
 
 // ---------- Precio manual (redondeado) por publicación ----------
@@ -1809,7 +1830,7 @@ function GrupoSkuCard({ g, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate
   const costoOk = !isNaN(costo) && costo > 0;
   const tres = g.miembros.length === 3;
   const difiere = campo => new Set(g.miembros.map(m => String(m[campo] == null ? '' : m[campo]))).size > 1;
-  const colorMargen = (mg, obj) => mg <= 0 ? 'var(--danger, #ef4444)' : (obj > 0 && mg < obj - 0.05 ? '#f59e0b' : undefined);
+  const colorMargen = (mg) => colorSemaforo(mg, prim);
 
   const filas = g.miembros.map((m, i) => {
     const cond = tres ? CONDICIONES_SKU[i] : null;
@@ -1870,8 +1891,8 @@ function GrupoSkuCard({ g, onUpdateGrupo, onUpdateMiembro, onRemove, onDuplicate
         h(CampoInput, { label: '% Cargo por venta', prefix: '%', value: prim.cargoVenta, onChange: v => onUpdateGrupo('cargoVenta', v) }),
         difiere('cargoVenta') && h('div', { className: 'data-note', style: { marginBottom: 0 } }, 'El % de cargo difiere entre las publicaciones de este SKU (se pisa con el valor que cargues acá).'),
         h(CampoInput, { label: '% Mg. de Utilidad deseado', prefix: '%', value: prim.mgUtilidad, onChange: v => onUpdateGrupo('mgUtilidad', v) }),
-        h(CampoInput, { label: '% Mg. mínimo aceptable (vacío = la mitad del deseado: ' + pct(margenMinimoDe({ mgUtilidad: prim.mgUtilidad })) + ')', prefix: '%', value: prim.mgMinimo == null ? '' : prim.mgMinimo, onChange: v => onUpdateGrupo('mgMinimo', v) }))),
-    h(AvisoMargenMinimo, { lineas: (() => { const lin = []; filas.forEach(f => { if (!f.mpromo) return; const nv = nivelMargen(f.mpromo.margenPct, prim); if (nv) lin.push({ nivel: nv.nivel, cond: f.cond ? f.cond.label : '', precio: Number(f.promo.precio), margenPct: f.mpromo.margenPct, minimo: nv.minimo }); }); return lin; })() }),
+        h(CampoInput, { label: '% Mg. mínimo de salida (vacío = piso fijo ' + pct(PISO_SALIDA) + ')', prefix: '%', value: prim.mgMinimo == null ? '' : prim.mgMinimo, onChange: v => onUpdateGrupo('mgMinimo', v) }))),
+    h(AvisoMargenMinimo, { lineas: (() => { const lin = []; filas.forEach(f => { const mf = f.mpromo || f.mp; if (!mf) return; const nv = nivelMargen(mf.margenPct, prim); if (nv) lin.push({ nivel: nv.nivel, cond: f.cond ? f.cond.label : '', precio: f.mpromo ? Number(f.promo.precio) : f.pub, conPromo: !!f.mpromo, margenPct: mf.margenPct, minimo: nv.minimo }); }); return lin; })() }),
     h('div', { className: 'promo-block' },
       h('h4', null, 'Condiciones de venta'),
       !costoOk && h('div', { className: 'sub-empty' }, 'Cargá el costo del producto para ver el precio sugerido y los márgenes. Los precios publicados ya se ven abajo.'),
@@ -2047,11 +2068,11 @@ function ProductoCostoCard({
           "Sin vincular a una publicación real todavía — sincronizá con Mercado Libre primero.")),
   /*#__PURE__*/React.createElement(ComponentesCosto, { p: p, cotizaciones: cotizaciones, ef: ef, onUpdate: onUpdate }),
   (() => {
-    const pv = promoVigente(p);
-    if (!pv || !r || r.error || !(r.costoProductoARS > 0)) return null;
-    const mp = margenConPrecio(Number(pv.precio), p, r.costoProductoARS, tasasCuotas);
+    const pf = precioFinalDe(p);
+    if (!pf || !r || r.error || !(r.costoProductoARS > 0)) return null;
+    const mp = margenConPrecio(pf.precio, p, r.costoProductoARS, tasasCuotas);
     const nv = nivelMargen(mp.margenPct, p);
-    return nv ? /*#__PURE__*/React.createElement(AvisoMargenMinimo, { lineas: [{ nivel: nv.nivel, cond: '', precio: Number(pv.precio), margenPct: mp.margenPct, minimo: nv.minimo }] }) : null;
+    return nv ? /*#__PURE__*/React.createElement(AvisoMargenMinimo, { lineas: [{ nivel: nv.nivel, cond: '', precio: pf.precio, conPromo: !!pf.promo, margenPct: mp.margenPct, minimo: nv.minimo }] }) : null;
   })(),
 
   /*#__PURE__*/React.createElement("div", {
@@ -2124,7 +2145,7 @@ function ProductoCostoCard({
     value: p.mgUtilidad,
     onChange: v => onUpdate(p.id, 'mgUtilidad', v)
   }), /*#__PURE__*/React.createElement(CampoInput, {
-    label: "% Mg. mínimo aceptable (vacío = la mitad del deseado: " + pct(margenMinimoDe({ mgUtilidad: p.mgUtilidad })) + ")",
+    label: '% Mg. mínimo de salida (vacío = piso fijo ' + pct(PISO_SALIDA) + ')',
     prefix: "%",
     value: p.mgMinimo == null ? '' : p.mgMinimo,
     onChange: v => onUpdate(p.id, 'mgMinimo', v)
@@ -7001,7 +7022,7 @@ function CalculadoraRapidaPanel() {
     man = { ...c, costo: rp.costoProductoARS, margen, margenPct: margen / pm * 100 };
   }
   // Rojo si el margen con este precio da negativo, amarillo si da positivo pero por debajo del
-  // "% Mg. mínimo aceptable" (vacío = la mitad del deseado).
+  // "% Mg. mínimo de salida" (vacío = piso fijo de 25 %).
   const nvManual = man ? nivelMargen(man.margenPct, { mgUtilidad: fp.mgUtilidad, mgMinimo: fp.mgMinimo }) : null;
   const tarjetaManual = () => h('div', { className: 'calc-manual-card' },
     h('h4', null, 'Precio manual (redondeado)'),
@@ -7092,7 +7113,7 @@ function CalculadoraRapidaPanel() {
     h(CampoInput, { key: 'mg', label: '% Mg. de Utilidad deseado', prefix: '%', value: fp.mgUtilidad, onChange: v => setP('mgUtilidad', v) }),
     h(CampoInput, {
       key: 'mgmin',
-      label: '% Mg. mínimo aceptable (vacío = la mitad del deseado: ' + pct(margenMinimoDe({ mgUtilidad: fp.mgUtilidad })) + ')', prefix: '%',
+      label: '% Mg. mínimo de salida (vacío = piso fijo ' + pct(PISO_SALIDA) + ')', prefix: '%',
       value: fp.mgMinimo, onChange: v => setP('mgMinimo', v)
     })
   ];
@@ -7269,8 +7290,9 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
   const tasasHoy = leerTasasCuotas();
   agruparPorSku(productosCosto).forEach(g => {
     const al = alertaMargenSku(g, tasasHoy);
-    if (al) negativos.push({ key: g.clave || g.id, etiqueta: g.sku || nombreCorto(g.miembros[0]), nivel: al.nivel, txt: al.lineas.map(l => (l.cond ? l.cond + ' ' : '') + pct(l.margenPct)).join(' · ') + ' con la promo (mínimo ' + pct(al.lineas[0].minimo) + ')', g });
+    if (al) negativos.push({ key: g.clave || g.id, etiqueta: g.sku || nombreCorto(g.miembros[0]), nivel: al.nivel, txt: (al.nivel === 'red' ? 'Bajo el piso: ' : 'Cerca del piso: ') + al.lineas.map(l => (l.cond ? l.cond + ' ' : '') + pct(l.margenPct)).join(' · ') + ' de salida (piso ' + pct(al.lineas[0].minimo) + ')', g });
   });
+  negativos.sort((a, b) => (a.nivel === b.nivel ? 0 : a.nivel === 'red' ? -1 : 1));
   agruparPorSku(productosCosto).forEach(g => g.miembros.forEach(m => {
     const etiqueta = g.sku || nombreCorto(m);
     const pv = promoVigente(m);
@@ -7320,6 +7342,21 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
     refrescar(n => n + 1);
   };
 
+  // Datos viejos al abrir (más de 12 h): se actualizan solos, una vez por sesión. Así el precio
+  // final de cada publicación sale de la promo REAL de hoy y no de la última sincronización a mano.
+  // Solo con los datos del servidor ya cargados (si no, podría guardar encima datos del navegador).
+  const viejos12 = fuentes.filter(f => !f.iso || (ahora - new Date(f.iso).getTime()) > 12 * 3600 * 1000);
+  React.useEffect(() => {
+    if (!viejos12.length) return;
+    if (MODO_WEB && !window.__jopexEstadoServidorOk) return;
+    try {
+      if (window.sessionStorage.getItem('jopex_auto_actualizado')) return;
+      window.sessionStorage.setItem('jopex_auto_actualizado', '1');
+    } catch (e) { return; }
+    if (!leerCfgBackend().url) return;
+    actualizarTodo();
+  }, []);
+
   const fila = (key, izq, der, onClick, cls) => h('div', { key, className: 'hoy-fila' + (cls ? ' ' + cls : '') + (onClick ? ' hoy-fila-click' : ''), onClick },
     h('div', { className: 'hoy-fila-izq' }, izq), h('div', { className: 'hoy-fila-der' }, der));
   const bloque = (titulo, irTxt, onIr, hijos) => h('section', { className: 'hoy-bloque' },
@@ -7350,7 +7387,10 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
     )),
 
     bloque('2. Precios y margen', 'Ir a Costos', () => irA('costos', ''), h('div', null,
-      negativos.length === 0 ? vacio('Ningún SKU está por debajo de su margen mínimo con la promo vigente.') : negativos.map(x => fila('n' + x.key, h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + x.nivel }), x.etiqueta), x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))),
+      fuentes[1].viejo && h('div', { className: 'hoy-aviso' }, 'Los precios y promos son del ' + fmtFecha(fuentes[1].iso) + ': pueden haber cambiado. Tocá "Actualizar todo" para ver los de hoy.'),
+      negativos.length === 0 ? vacio(fuentes[1].viejo
+        ? 'Con los datos del ' + fmtFecha(fuentes[1].iso) + ', ningún SKU queda cerca ni debajo del piso (' + pct(PISO_SALIDA) + ' de salida).'
+        : 'Ningún SKU queda cerca ni debajo del piso de ' + pct(PISO_SALIDA) + ' de salida con el precio final.') : negativos.map(x => fila('n' + x.key, h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + x.nivel }), x.etiqueta), x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))),
       venceLineas.length > 0 && h('h3', { className: 'hoy-sub' }, 'Ofertas que vencen en 48 h'),
       venceLineas.slice(0, 8).map(x => fila('v' + x.key, x.etiqueta, x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))),
       empiezaLineas.length > 0 && h('h3', { className: 'hoy-sub' }, 'Ofertas que empiezan hoy'),
@@ -8627,6 +8667,8 @@ async function cargarEstadoDelServidor() {
         if (j.datos[k] != null) window.localStorage.setItem(k, j.datos[k]);
       });
     }
+    // Lo usa la actualización automática de "Hoy": solo corre si el panel tiene los datos del servidor.
+    window.__jopexEstadoServidorOk = true;
   } catch (e) {
     console.warn('No se pudo cargar el estado del servidor:', e.message);
   }
