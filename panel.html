@@ -1042,9 +1042,15 @@ const TRAMOS_CARGO_FIJO = tramosCargoFijo(null);
 // 3 y 6 cuotas: lo que cobra Mercado Libre (verificado en su pantalla de promociones: 8,5% y 12,9%).
 // 9 y 12 cuotas: sin dato verificado todavía, se dejan como estaban.
 const TASAS_CUOTAS_DEFAULT = { '3': 8.50, '6': 12.90, '9': 17.80, '12': 21.60 };
+// Tramos contiguos: cada uno va desde su "desde" hasta justo antes del "desde" del siguiente.
+// (Antes se comparaba contra "hasta" = $14.999 / $23.999 / $32.999 y un precio con centavos —
+// ej. $14.999,50, $32.999,90 o un sugerido calculado— caía en el hueco y salía SIN cargo fijo.)
+const enTramo = (precio, tramos, i) => precio >= tramos[i].desde && (i === tramos.length - 1 || precio < tramos[i + 1].desde);
 function cargoFijoDe(precio, p) {
-  const t = tramosCargoFijo(p).find(t => precio >= t.desde && precio <= t.hasta);
-  return t ? t.fijo : 0;
+  if (!(precio > 0)) return 0;
+  const tramos = tramosCargoFijo(p);
+  const i = tramos.findIndex((t, k) => enTramo(precio, tramos, k));
+  return i >= 0 ? tramos[i].fijo : 0;
 }
 // El cargo fijo depende del precio, y el precio es lo que estamos despejando:
 // probamos tramo por tramo y nos quedamos con el que da un precio coherente con
@@ -1052,9 +1058,10 @@ function cargoFijoDe(precio, p) {
 // lo resolvemos en el piso del tramo sin cargo fijo: ahí el margen es MAYOR.
 function resolverPrecio(base, coef, p) {
   const tramos = tramosCargoFijo(p);
-  for (const t of tramos) {
+  for (let i = 0; i < tramos.length; i++) {
+    const t = tramos[i];
     const precio = (base + t.fijo) / coef;
-    if (precio >= t.desde && precio <= t.hasta) {
+    if (enTramo(precio, tramos, i)) {
       return { precio, cargoFijo: t.fijo, salto: false };
     }
   }
@@ -7816,7 +7823,11 @@ function CalculadoraRapidaPanel() {
     if (!(precio > 0)) return null;
     const faltaPeso = !(Number(fp.pesoKg) > 0);
     const envioSug = fp.envioML === '' ? envioSugeridoML(precio, fp) : null;
+    const fijoAca = cargoFijoDe(precio, fp);
     return h(React.Fragment, null,
+      precio < UMBRAL_ENVIO_GRATIS && h('div', { className: 'aviso-cargo-fijo' },
+        'Debajo de $33.000: Mercado Libre cobra un cargo fijo de ', h('b', null, money(fijoAca)),
+        ' por unidad vendida (' + (fijoAca === 0 ? 'revisá los datos' : 'tramo ' + (precio < 15000 ? 'hasta $14.999' : precio < 24000 ? '$15.000 a $23.999' : '$24.000 a $32.999') + ', ' + (Number(fp.pesoKg) > 0 ? 'peso ' + String(fp.pesoKg).replace('.', ',') + ' kg' : 'hasta 0,3 kg')) + '), además de la comisión. Ya está descontado del resultado.'),
       faltaPeso && precio < UMBRAL_ENVIO_GRATIS && h('div', { className: 'data-note' },
         'Falta el peso del paquete: el cargo fijo está calculado con hasta 0,3 kg. Si pesa más, ML cobra más.'),
       envioSug != null && h('div', { className: 'data-note' },
@@ -8100,9 +8111,9 @@ function CalculadoraRapidaPanel() {
         h('div', { className: 'calc-field-label' }, f.esImportado ? 'Costo máximo puesto en Argentina, por unidad' : 'Costo máximo por unidad'),
         h('div', { className: 'costo-out-grid' },
           maximos.map(m => h(CampoCalculado, { key: m.label, label: m.label, value: oNoCierra(costoMaxCon(m.mg), money), highlight: !f.esImportado && m.mg === mgObj })))),
+      inv && avisosDe(po),
       inv && h('details', { className: 'calc-desglose' },
         h('summary', null, 'Vendiendo a ' + money(po) + ': lo que se lleva ML'),
-        avisosDe(po),
         h('div', { className: 'costo-out-grid' },
           camposCargos(inv),
           h(CampoCalculado, { label: 'Depósito de Mercado Libre', value: money(inv.deposito), highlight: true, danger: inv.deposito <= 0 }))));
@@ -10819,6 +10830,7 @@ function JopexPanel() {
           white-space: nowrap;
         }
         .estado-pendiente { background: rgba(255,255,255,0.08); color: var(--text-secondary); }
+        .aviso-cargo-fijo { border-left: 4px solid #E0796E; background: rgba(224,121,110,0.12); padding: 8px 12px; margin: 8px 0; font-size: 13px; border-radius: 4px; }
         .etapa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
         .etapa-chip { border: 1px solid var(--border, #444); background: transparent; color: var(--text-primary); border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
         .etapa-chip.activo { background: var(--text-primary); color: var(--bg-primary, #111); }
