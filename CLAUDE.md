@@ -95,10 +95,21 @@ Flete +30%:
 - **Acordeón, no todo abierto a la vez**: una cotización por producto queda
   expandida (la "elegida", o la última cargada si ninguna lo está), el resto
   colapsado como historial con un badge de estado (Pendiente/Elegido/
-  Descartado). Nunca se borran las descartadas.
-- **"Marcar como elegido"** reemplaza al viejo botón manual "Enviar a
-  Costos": al elegir una, se manda el costo a Costos automáticamente y las
-  demás cotizaciones del mismo producto pasan a "Descartado" solas.
+  Descartado). Las descartadas no se borran solas; desde el 14/12/2026 hay un
+  botón "Borrar descartadas (N)" en la cabecera del producto (con confirmación),
+  visible solo cuando ya hay un proveedor elegido.
+- **Etapas del producto en Comprar (14/12/2026)**: se calculan al vuelo
+  (`etapaDe()`), no se guardan: Investigando → En tránsito (elegido, sin costo
+  definitivo) → Nacionalizado (costo definitivo cargado) → En catálogo (campo
+  `altaCatalogo`, o con publicación ML asignada, o ya existe tarjeta con ese
+  nombre en Precios). Hay chips para filtrar por etapa.
+- **"Marcar como elegido"**: las demás cotizaciones del mismo producto pasan a
+  "Descartado" solas. Si la cotización apunta a una publicación de ML existente
+  (reposición), manda el costo a Precios como antes. Si es un **producto nuevo**,
+  NO lo crea en Precios: queda "En tránsito". El alta al catálogo es un paso
+  aparte ("Dar de alta en catálogo", en la cabecera) que aparece solo cuando el
+  costo definitivo (nacionalización) está cargado, y manda el costo REAL.
+  Regla del usuario: un producto no entra al catálogo hasta estar nacionalizado.
 - Incidencia del flete sobre el costo total: alerta visual (rojo) si supera
   30% — señal de que conviene renegociar el envío o consolidar pedidos.
 

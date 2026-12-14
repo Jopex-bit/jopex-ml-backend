@@ -3870,7 +3870,8 @@ function CotizacionRow({
   expandido,
   onToggle,
   estado,
-  onSetEstado
+  onSetEstado,
+  enCatalogo
 }) {
   const h = React.createElement;
   const r = calcularCotizacion(c);
@@ -4173,17 +4174,25 @@ function CotizacionRow({
         h('button', {
           type: 'button', className: 'add-btn cotiz-enviar-btn',
           onClick: () => onSetEstado(c, estado === 'elegido' ? 'pendiente' : 'elegido', r, def, destino)
-        }, estado === 'elegido' ? (c.esPieza ? '✓ Elegido — pieza lista para armar SKU' : '✓ Elegido — pasó a Costos') : 'Marcar como elegido')),
+        }, estado === 'elegido'
+          ? (c.esPieza ? '✓ Elegido — pieza lista para armar SKU' : (destino || enCatalogo) ? '✓ Elegido — pasó a Precios' : '✓ Elegido — en tránsito')
+          : 'Marcar como elegido')),
       h('p', { className: 'lineas-hint' },
         estado === 'elegido' && c.esPieza
           ? 'Pieza elegida: no se creó tarjeta en Costos. Sumala como componente en el SKU que la usa (Costos → Componentes).'
+          : estado === 'elegido' && !destino && !enCatalogo
+          ? (def
+              ? 'Producto nacionalizado. Arriba, en la cabecera del producto, tocá "Dar de alta en catálogo" para crearlo en Precios con el costo DEFINITIVO (' + money(def.unitario) + ' por unidad).'
+              : 'Proveedor elegido: el producto queda EN TRÁNSITO. Cuando lo nacionalices, cargá el costo definitivo acá abajo… y arriba te aparece "Dar de alta en catálogo".')
           : estado === 'elegido'
           ? (def
               ? 'Se mandó el costo DEFINITIVO: ' + money(def.unitario) + ' por unidad. Las demás cotizaciones de este producto quedan descartadas.'
               : 'Se mandó el costo estimado: ' + money(r.precioLandedArs) + ' por unidad. Las demás cotizaciones de este producto quedan descartadas.')
-          : (def
-              ? 'Al marcarla como elegida se manda el costo DEFINITIVO: ' + money(def.unitario) + ' por unidad.'
-              : 'Al marcarla como elegida se manda el costo estimado: ' + money(r.precioLandedArs) + ' por unidad.'))));
+          : destino
+          ? (def
+              ? 'Al marcarla como elegida se manda el costo DEFINITIVO a esa publicación: ' + money(def.unitario) + ' por unidad.'
+              : 'Al marcarla como elegida se manda el costo estimado a esa publicación: ' + money(r.precioLandedArs) + ' por unidad.')
+          : 'Producto nuevo: al elegirla queda EN TRÁNSITO (no se crea en Precios todavía). El alta al catálogo se hace cuando esté nacionalizado.')));
 }
 
 // ============================================================================
@@ -4567,6 +4576,38 @@ function InvestigacionPanel({
   // Cotizaciones cargadas antes de que existiera el campo 'estado': si ya tenían
   // un destino de ML asignado, las tratamos como 'elegido'; si no, 'pendiente'.
   const estadoDe = c => c.estado || (c.destinoMl ? 'elegido' : 'pendiente');
+  // Etapa del producto (se calcula al vuelo, no se guarda):
+  //   investigando → todavía no elegiste proveedor
+  //   transito     → proveedor elegido, falta el costo definitivo (nacionalización)
+  //   nacionalizado→ costo definitivo cargado, falta darlo de alta en Precios
+  //   catalogo     → ya está en Precios (alta hecha, publicación de ML asignada, o una tarjeta con ese nombre)
+  const enCatalogoDe = el => !!el && (!!el.altaCatalogo || !!el.destinoMl || (productos || []).some(p => (p.nombre || '').trim().toLowerCase() === (el.producto || '').trim().toLowerCase() && (el.producto || '').trim() !== ''));
+  const etapaDe = g => {
+    const el = g.items.find(x => estadoDe(x) === 'elegido');
+    if (!el) return 'investigando';
+    if (el.esPieza) return 'catalogo';
+    if (enCatalogoDe(el)) return 'catalogo';
+    const r = calcularCotizacion(el);
+    return r && calcularDefinitivo(el, r) ? 'nacionalizado' : 'transito';
+  };
+  const ETAPAS = [['investigando', 'Investigando'], ['transito', 'En tránsito'], ['nacionalizado', 'Nacionalizado — falta alta'], ['catalogo', 'En catálogo']];
+  const [filtroEtapa, setFiltroEtapa] = useState('');
+  // Alta al catálogo: crea/actualiza la tarjeta en Precios con el costo REAL del lote.
+  const darDeAlta = el => {
+    const r = calcularCotizacion(el);
+    const def = r ? calcularDefinitivo(el, r) : null;
+    if (!r || !def) return;
+    enviarACostos(el, r, el.destinoMl || '', def);
+    const hoy = new Date().toISOString().slice(0, 10);
+    setCotizaciones(prev => prev.map(cc => cc.id === el.id ? { ...cc, altaCatalogo: hoy } : cc));
+  };
+  // Limpieza: borra las cotizaciones descartadas de un producto (solo cuando ya hay uno elegido).
+  const borrarDescartadas = g => {
+    const ids = g.items.filter(x => estadoDe(x) === 'descartado').map(x => x.id);
+    if (!ids.length) return;
+    if (typeof window !== 'undefined' && !window.confirm('¿Borrar las ' + ids.length + ' cotización(es) descartada(s) de "' + (g.items[0].producto || 'este producto') + '"? No se puede deshacer.')) return;
+    setCotizaciones(prev => prev.filter(cc => !ids.includes(cc.id)));
+  };
   // NUEVO: TC único para convertir la comparación a pesos (no pisa el TC de cada cotización)
   const [tcComparar, setTcComparar] = useState(() => {
     try { return window.localStorage.getItem('jopex_tc_comparar') || ''; } catch (e) { return ''; }
@@ -4717,7 +4758,10 @@ function InvestigacionPanel({
   // Marca una cotización como 'elegido' (manda su costo a Costos y descarta las
   // demás del mismo producto) o la vuelve a 'pendiente'.
   const marcarEstado = (c, nuevoEstado, r, def, destinoMl) => {
-    if (nuevoEstado === 'elegido' && r && !c.esPieza) {
+    // Producto nuevo (sin publicación de ML): elegir el proveedor NO lo crea en Precios;
+    // queda en tránsito y el alta al catálogo se hace con el costo real, ya nacionalizado.
+    // Reposición de una publicación existente: se manda el costo como siempre.
+    if (nuevoEstado === 'elegido' && r && !c.esPieza && destinoMl) {
       enviarACostos(c, r, destinoMl, def);
     }
     const grupoDe = x => (x.producto || '').trim().toLowerCase();
@@ -4745,9 +4789,11 @@ function InvestigacionPanel({
     }
     grupos[indiceGrupos[key]].items.push(c);
   });
-  const gruposVisibles = seleccion
+  const gruposVisibles = (seleccion
     ? grupos.filter(g => ((g.items[0].producto || '').trim().toLowerCase() || ('__' + g.items[0].id)) === seleccion)
-    : grupos;
+    : grupos).filter(g => !filtroEtapa || etapaDe(g) === filtroEtapa);
+  const cuentaEtapa = {};
+  grupos.forEach(g => { const e = etapaDe(g); cuentaEtapa[e] = (cuentaEtapa[e] || 0) + 1; });
   return /*#__PURE__*/React.createElement("div", {
     className: "module-panel"
   }, /*#__PURE__*/React.createElement("div", {
@@ -4782,7 +4828,11 @@ function InvestigacionPanel({
   }, /*#__PURE__*/React.createElement(Plus, {
     size: 16
   }), "Nueva cotización"))),
-  pubsMsg && /*#__PURE__*/React.createElement("div", { className: "sync-linea", style: { marginBottom: 10 } }, pubsMsg), gruposVisibles.map((g, gi) => {
+  pubsMsg && /*#__PURE__*/React.createElement("div", { className: "sync-linea", style: { marginBottom: 10 } }, pubsMsg),
+  !seleccion && React.createElement("div", { className: "etapa-chips" },
+    [['', 'Todos (' + grupos.length + ')']].concat(ETAPAS.map(([id, t]) => [id, t + ' (' + (cuentaEtapa[id] || 0) + ')'])).map(([id, t]) =>
+      React.createElement("button", { key: id || 'todos', type: "button", className: 'etapa-chip' + (filtroEtapa === id ? ' activo' : '') + (id ? ' etapa-' + id : ''), onClick: () => setFiltroEtapa(id) }, t))),
+  gruposVisibles.map((g, gi) => {
     // Acordeón: por defecto se muestra expandida la cotización 'elegida' del
     // producto; si ninguna está elegida todavía, la última cargada.
     const gKey = keyGrupo(g);
@@ -4821,7 +4871,21 @@ function InvestigacionPanel({
     onClick: () => addCotizacion(g.items[0].producto)
   }, /*#__PURE__*/React.createElement(Plus, {
     size: 14
-  }), "Otra cotización para este producto")), React.createElement(ComparadorObjetivo, {
+  }), "Otra cotización para este producto")), (() => {
+    const etapa = etapaDe(g);
+    const el = g.items.find(x => estadoDe(x) === 'elegido');
+    const nDesc = g.items.filter(x => estadoDe(x) === 'descartado').length;
+    const rEl = el ? calcularCotizacion(el) : null;
+    const defEl = el && rEl ? calcularDefinitivo(el, rEl) : null;
+    const etiqueta = (ETAPAS.find(e => e[0] === etapa) || [])[1];
+    return React.createElement("div", { className: "etapa-barra" },
+      React.createElement("span", { className: 'etapa-badge etapa-' + etapa }, etiqueta),
+      el && React.createElement("span", { className: "etapa-prov" }, 'Proveedor elegido: ' + (el.proveedor || '(sin nombre)')),
+      etapa === 'nacionalizado' && defEl && React.createElement("button", { type: "button", className: "add-btn etapa-alta-btn", onClick: () => darDeAlta(el) },
+        '✓ Dar de alta en catálogo · ' + money(defEl.unitario) + ' / u'),
+      el && nDesc > 0 && etapa !== 'investigando' && React.createElement("button", { type: "button", className: "add-btn ghost-btn", onClick: () => borrarDescartadas(g) },
+        'Borrar descartadas (' + nDesc + ')'));
+  })(), React.createElement(ComparadorObjetivo, {
     g: g, productos: productos, cotizaciones: cotizaciones, estadoDe: estadoDe,
     onElegir: (c, r, def) => marcarEstado(c, 'elegido', r, def, c.destinoMl || ''),
     onAbrir: id => setExpandidoPorGrupo(prev => ({ ...prev, [gKey]: id })),
@@ -4838,7 +4902,8 @@ function InvestigacionPanel({
     expandido: expandedId === c.id,
     onToggle: () => setExpandidoPorGrupo(prev => ({ ...prev, [gKey]: expandedId === c.id ? null : c.id })),
     estado: estadoDe(c),
-    onSetEstado: marcarEstado
+    onSetEstado: marcarEstado,
+    enCatalogo: enCatalogoDe(c)
   }))), /*#__PURE__*/React.createElement(ComparadorProveedores, {
     items: g.items,
     tc: tcComparar,
@@ -10733,6 +10798,16 @@ function JopexPanel() {
           white-space: nowrap;
         }
         .estado-pendiente { background: rgba(255,255,255,0.08); color: var(--text-secondary); }
+        .etapa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
+        .etapa-chip { border: 1px solid var(--border, #444); background: transparent; color: var(--text-primary); border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+        .etapa-chip.activo { background: var(--text-primary); color: var(--bg-primary, #111); }
+        .etapa-barra { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 8px 0 12px; }
+        .etapa-badge { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 6px; }
+        .etapa-badge.etapa-investigando { background: rgba(154,154,148,0.2); color: var(--text-primary); }
+        .etapa-badge.etapa-transito { background: rgba(31,73,98,0.35); color: #9fd0ee; }
+        .etapa-badge.etapa-nacionalizado { background: rgba(224,121,110,0.2); color: #E0796E; }
+        .etapa-badge.etapa-catalogo { background: rgba(128,181,89,0.2); color: #80B559; }
+        .etapa-prov { font-size: 13px; opacity: 0.8; }
         .estado-elegido { background: rgba(61,220,60,0.15); color: var(--lime); }
         .estado-descartado { background: rgba(255,77,94,0.12); color: var(--red-glow); }
         .cotiz-proveedor-input {
