@@ -102,7 +102,9 @@ Flete +30%:
   (`etapaDe()`), no se guardan: Investigando → En tránsito (elegido, sin costo
   definitivo) → Nacionalizado (costo definitivo cargado) → En catálogo (campo
   `altaCatalogo`, o con publicación ML asignada, o ya existe tarjeta con ese
-  nombre en Precios). Hay chips para filtrar por etapa.
+  nombre en Precios). Hay chips para filtrar por etapa y, debajo, un menú
+  desplegable "Producto": se ve UN producto por vez (por defecto el primero de
+  la etapa), con la opción "Ver todos". "Nueva cotización" muestra sola la nueva.
 - **"Marcar como elegido"**: las demás cotizaciones del mismo producto pasan a
   "Descartado" solas. Si la cotización apunta a una publicación de ML existente
   (reposición), manda el costo a Precios como antes. Si es un **producto nuevo**,

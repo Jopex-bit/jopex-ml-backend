@@ -4591,7 +4591,10 @@ function InvestigacionPanel({
     return r && calcularDefinitivo(el, r) ? 'nacionalizado' : 'transito';
   };
   const ETAPAS = [['investigando', 'Investigando'], ['transito', 'En tránsito'], ['nacionalizado', 'Nacionalizado — falta alta'], ['catalogo', 'En catálogo']];
-  const [filtroEtapa, setFiltroEtapa] = useState('');
+  const [filtroEtapa, setFiltroEtapaRaw] = useState('');
+  // Producto que se ve dentro de la etapa ('' = el primero de la lista, '__todos' = todos).
+  const [prodSel, setProdSel] = useState('');
+  const setFiltroEtapa = e => { setFiltroEtapaRaw(e); setProdSel(''); };
   // Alta al catálogo: crea/actualiza la tarjeta en Precios con el costo REAL del lote.
   const darDeAlta = el => {
     const r = calcularCotizacion(el);
@@ -4678,6 +4681,8 @@ function InvestigacionPanel({
     const nueva = cotizacionVacia();
     if (producto) nueva.producto = producto;
     setCotizaciones(prev => [...prev, nueva]);
+    // Producto nuevo: se muestra solo, listo para cargar.
+    if (!producto) { setFiltroEtapaRaw(''); setProdSel('__' + nueva.id); }
   };
   const removeCotizacion = id => {
     setCotizaciones(prev => prev.filter(c => c.id !== id));
@@ -4789,9 +4794,13 @@ function InvestigacionPanel({
     }
     grupos[indiceGrupos[key]].items.push(c);
   });
-  const gruposVisibles = (seleccion
-    ? grupos.filter(g => ((g.items[0].producto || '').trim().toLowerCase() || ('__' + g.items[0].id)) === seleccion)
-    : grupos).filter(g => !filtroEtapa || etapaDe(g) === filtroEtapa);
+  const claveG = g => (g.items[0].producto || '').trim().toLowerCase() || ('__' + g.items[0].id);
+  const gruposEtapa = grupos.filter(g => !filtroEtapa || etapaDe(g) === filtroEtapa);
+  const prodActivo = prodSel === '__todos' ? '__todos'
+    : (gruposEtapa.find(g => claveG(g) === prodSel) ? prodSel : (gruposEtapa[0] ? claveG(gruposEtapa[0]) : ''));
+  const gruposVisibles = seleccion
+    ? grupos.filter(g => claveG(g) === seleccion)
+    : prodActivo === '__todos' ? gruposEtapa : gruposEtapa.filter(g => claveG(g) === prodActivo);
   const cuentaEtapa = {};
   grupos.forEach(g => { const e = etapaDe(g); cuentaEtapa[e] = (cuentaEtapa[e] || 0) + 1; });
   return /*#__PURE__*/React.createElement("div", {
@@ -4832,6 +4841,17 @@ function InvestigacionPanel({
   !seleccion && React.createElement("div", { className: "etapa-chips" },
     [['', 'Todos (' + grupos.length + ')']].concat(ETAPAS.map(([id, t]) => [id, t + ' (' + (cuentaEtapa[id] || 0) + ')'])).map(([id, t]) =>
       React.createElement("button", { key: id || 'todos', type: "button", className: 'etapa-chip' + (filtroEtapa === id ? ' activo' : '') + (id ? ' etapa-' + id : ''), onClick: () => setFiltroEtapa(id) }, t))),
+  !seleccion && (gruposEtapa.length
+    ? React.createElement("label", { className: "etapa-selector" },
+        React.createElement("span", { className: "calc-field-label" }, 'Producto'),
+        React.createElement("select", { value: prodActivo, onChange: e => setProdSel(e.target.value) },
+          gruposEtapa.map(g => {
+            const el = g.items.find(x => estadoDe(x) === 'elegido');
+            return React.createElement("option", { key: claveG(g), value: claveG(g) },
+              (g.items[0].producto || '(sin nombre)') + ' · ' + g.items.length + ' cotiz.' + (el && el.proveedor ? ' · ' + el.proveedor : ''));
+          }),
+          gruposEtapa.length > 1 && React.createElement("option", { value: '__todos' }, '— Ver todos (' + gruposEtapa.length + ') —')))
+    : React.createElement("div", { className: "sub-empty" }, 'No hay productos en esta etapa.')),
   gruposVisibles.map((g, gi) => {
     // Acordeón: por defecto se muestra expandida la cotización 'elegida' del
     // producto; si ninguna está elegida todavía, la última cargada.
@@ -4860,6 +4880,7 @@ function InvestigacionPanel({
       g.items.forEach(c => updateField(c.id, 'producto', nuevo));
       // Si este grupo estaba seleccionado en el menú, la selección lo sigue:
       // sin esto, al escribir la primera letra cambia la clave y la tarjeta desaparece.
+      if (prodSel === claveVieja || (!prodSel && prodActivo === claveVieja)) setProdSel(nuevo.trim().toLowerCase() || ('__' + g.items[0].id));
       if (seleccion && seleccion === claveVieja && setSeleccion) {
         setSeleccion(nuevo.trim().toLowerCase() || ('__' + g.items[0].id));
       }
@@ -10801,6 +10822,8 @@ function JopexPanel() {
         .etapa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
         .etapa-chip { border: 1px solid var(--border, #444); background: transparent; color: var(--text-primary); border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
         .etapa-chip.activo { background: var(--text-primary); color: var(--bg-primary, #111); }
+        .etapa-selector { display: flex; flex-direction: column; gap: 4px; margin: 0 0 16px; max-width: 520px; }
+        .etapa-selector select { padding: 9px 10px; font-size: 14px; border-radius: 6px; background: var(--bg-card, #1b1b1b); color: var(--text-primary); border: 1px solid var(--border, #444); }
         .etapa-barra { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 8px 0 12px; }
         .etapa-badge { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 6px; }
         .etapa-badge.etapa-investigando { background: rgba(154,154,148,0.2); color: var(--text-primary); }
