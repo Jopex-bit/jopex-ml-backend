@@ -25,7 +25,9 @@ const axios = require('axios');
 // ---------------------------------------------------------------------------
 
 const CLAVE_CACHE = 'jopex_envios_flex_cache';
-const VERSION_CACHE = 2;
+// v3: además de los Flex, guarda los envíos por Mercado Envíos (colecta / agencia / correo), que
+// también los empaqueta y despacha Novaflex. Los FULL los arma Mercado Libre y no se miran.
+const VERSION_CACHE = 3;
 const FINALES = ['delivered', 'cancelled', 'not_delivered'];
 const esFecha = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 const TZ_AR = 'America/Argentina/Buenos_Aires';
@@ -89,20 +91,40 @@ module.exports = (app) => {
       });
 
       let cache = await store.readKey(CLAVE_CACHE);
-      if (!cache || cache.version !== VERSION_CACHE) cache = { version: VERSION_CACHE, no_flex: {}, flex: {} };
+      if (!cache || cache.version !== VERSION_CACHE) cache = { version: VERSION_CACHE, no_flex: {}, flex: {}, me: {} };
+      if (!cache.me) cache.me = {};
 
       const ids = Object.keys(porEnvio);
-      const pendientes = ids.filter(sid => !cache.no_flex[sid] && !(cache.flex[sid] && FINALES.includes(cache.flex[sid].estado) && !crudo));
+      const terminado = x => x && FINALES.includes(x.estado);
+      const pendientes = ids.filter(sid => !cache.no_flex[sid] && !((terminado(cache.flex[sid]) || terminado(cache.me[sid])) && !crudo));
       for (let i = 0; i < pendientes.length; i += 5) {
         await Promise.all(pendientes.slice(i, i + 5).map(async sid => {
           try {
             const s = (await axios.get(`${API}/shipments/${sid}`, { ...auth, timeout: 10000 })).data || {};
-            if (s.logistic_type !== 'self_service') { cache.no_flex[sid] = 1; delete cache.flex[sid]; return; }
             const ra = s.receiver_address || {};
             const sh = s.status_history || {};
+            if (s.logistic_type === 'fulfillment' || !s.logistic_type) { cache.no_flex[sid] = 1; delete cache.flex[sid]; delete cache.me[sid]; return; }
+            if (s.logistic_type !== 'self_service') {
+              // Mercado Envíos despachado por Novaflex: cobra el empaquetado (no la tarifa por zona).
+              cache.me[sid] = {
+                logistica: s.logistic_type,
+                estado: s.status || null,
+                subestado: s.substatus || null,
+                fecha_listo: sh.date_ready_to_ship || null,
+                fecha_despacho: sh.date_shipped || null,
+                fecha_entrega: sh.date_delivered || null,
+                fecha_cancelado: sh.date_cancelled || null,
+                localidad: (ra.city && ra.city.name) || null,
+                provincia: (ra.state && ra.state.name) || null,
+                cp: ra.zip_code || null,
+              };
+              delete cache.flex[sid];
+              return;
+            }
             const env = {
               estado: s.status || null,
               subestado: s.substatus || null,
+              fecha_listo: sh.date_ready_to_ship || null,
               fecha_despacho: sh.date_shipped || null,
               fecha_entrega: sh.date_delivered || null,
               fecha_no_entregado: sh.date_not_delivered || null,
@@ -161,7 +183,27 @@ module.exports = (app) => {
         };
       }).sort((a, b) => String(a.fecha_venta).localeCompare(String(b.fecha_venta)));
 
-      res.json({ generado_en: new Date().toISOString(), desde, hasta, ordenes_revisadas: ordenes.length, envios, diagnostico });
+      // Envíos por Mercado Envíos (no Flex, no Full): Novaflex los empaqueta y los lleva a la agencia / colecta.
+      const envios_me = ids.filter(sid => cache.me[sid]).map(sid => {
+        const b = porEnvio[sid];
+        const m = cache.me[sid];
+        return {
+          envio_id: Number(sid),
+          ordenes: b.ordenes,
+          pack: b.pack,
+          estados_orden: b.estados_orden,
+          fecha_venta: b.fecha_venta,
+          dia_venta: diaAR(b.fecha_venta),
+          dia_listo: diaAR(m.fecha_listo),
+          dia_despacho: diaAR(m.fecha_despacho),
+          dia_entrega: diaAR(m.fecha_entrega),
+          productos: b.productos,
+          monto: b.productos.reduce((t, p) => t + p.precio * p.cant, 0),
+          ...m,
+        };
+      }).sort((a, b) => String(a.fecha_venta).localeCompare(String(b.fecha_venta)));
+
+      res.json({ generado_en: new Date().toISOString(), desde, hasta, ordenes_revisadas: ordenes.length, envios, envios_me, diagnostico });
     } catch (err) {
       console.error(err.response?.data || err.message);
       res.status(500).json({ error: 'No se pudo armar el historial de envíos Flex.', detalle: err.response?.data || err.message, diagnostico });
