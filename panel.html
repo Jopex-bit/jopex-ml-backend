@@ -1574,7 +1574,16 @@ function agruparStock(stockProductos, costosProductos) {
     if (!gg.familia && inf.familia) gg.familia = inf.familia;
     if (inf.logistica && (!gg.logistica || inf.logistica === 'fulfillment')) gg.logistica = inf.logistica;
   });
-  grupos.forEach(g => { g.virtual = consolidarStock(g.miembros, g.sku, g.fullIds); g.id = g.virtual.id; });
+  grupos.forEach(g => {
+    g.virtual = consolidarStock(g.miembros, g.sku, g.fullIds);
+    // SKU suelto (sin familia) que no tiene ninguna publicación por FULL: lo publicado en Mercado Libre es
+    // un número configurado, no stock en FULL. FULL queda en 0 y lo publicado se guarda aparte para mostrarlo.
+    // Si no se conoce la logística de ninguna publicación, queda como antes.
+    if (!g.familia && g.logistica && g.logistica !== 'fulfillment') {
+      g.virtual = { ...g.virtual, stockFull: 0, stockPublicadoML: Number(g.virtual.stockFull) || 0, sinFull: true };
+    }
+    g.id = g.virtual.id;
+  });
   return grupos;
 }
 // Pool de una familia: los SKU de una familia son el mismo producto físico (mismo lote, mismo depósito).
@@ -5575,7 +5584,9 @@ function UbicacionesStock({ seleccionado, famSel, setCampo }) {
       h('div', { className: 'ubic-card ubic-full' },
         h('div', { className: 'ubic-titulo' }, 'Stock FULL'),
         h('div', { className: 'ubic-valor' }, u.stockFull, h('span', null, ' u')),
-        h('div', { className: 'ubic-sub ubic-auto' }, '🔒 Automático — lo trae "Sincronizar con Mercado Libre"'),
+        seleccionado.sinFull
+          ? h('div', { className: 'ubic-sub' }, 'Este SKU no sale por FULL. En Mercado Libre tenés publicadas ' + (seleccionado.stockPublicadoML || 0) + ' u: cargá dónde están en Rodríguez Peña o Flex.')
+          : h('div', { className: 'ubic-sub ubic-auto' }, '🔒 Automático — lo trae "Sincronizar con Mercado Libre"'),
         famSel && h('div', { className: 'ubic-sub' }, skusFull.map((x, i) => h('div', { key: i }, x.sku + ': ' + x.n + ' u')))),
       h('div', { className: 'ubic-card ubic-rp' },
         h('div', { className: 'ubic-titulo' }, 'Stock Rodríguez Peña'),
@@ -5912,7 +5923,7 @@ async function traerStockML(cfg, productos) {
 // familia (calcularUbicacionesStock y calcularModeloStock): no hay otra cuenta.
 function StockPorDeposito({ grupos, familias, onElegir }) {
   const h = React.createElement;
-  const [verSinDatos, setVerSinDatos] = useState(false);
+  const [verSinDatos, setVerSinDatos] = useState(true);
   const filas = [];
   const vistas = {};
   grupos.forEach(g => {
@@ -5931,7 +5942,8 @@ function StockPorDeposito({ grupos, familias, onElegir }) {
   });
   const orden = { red: 0, amber: 1, green: 2 };
   const conModelo = filas.filter(x => x.r).sort((a, b) => (orden[a.nivel] - orden[b.nivel]) || (b.r.cantidadAPedir - a.r.cantidadAPedir));
-  const sinModelo = filas.filter(x => !x.r && x.u && (x.u.hayContado > 0 || x.u.ordenesEnTransito > 0));
+  // También los SKU sin FULL que tienen stock publicado pero todavía no tienen conteo: aparecen para cargarlo.
+  const sinModelo = filas.filter(x => !x.r && x.u && (x.u.hayContado > 0 || x.u.ordenesEnTransito > 0 || Number(x.v.stockPublicadoML) > 0));
   const n = v => (v == null || isNaN(v) ? '—' : Number(v).toLocaleString('es-AR'));
   const ESTADO = { red: 'Pedir ya', amber: 'Cerca del mínimo', green: 'Bien' };
   const fila = x => {
@@ -5947,7 +5959,7 @@ function StockPorDeposito({ grupos, familias, onElegir }) {
       h('td', { className: 'num' }, x.r ? n(x.r.Min) + ' / ' + n(x.r.Max) : '—'),
       h('td', { className: 'num' }, x.r && x.r.cantidadAPedir > 0 ? n(x.r.cantidadAPedir) + (x.r.capitalAInvertir > 0 ? ' (≈US$' + Math.round(x.r.capitalAInvertir).toLocaleString('es-AR') + ')' : '') : '—'),
       h('td', { className: 'num' }, x.dias != null ? '~' + n(x.dias) + ' días' : '—'),
-      h('td', null, x.nivel ? h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + x.nivel }), ESTADO[x.nivel]) : h('span', { className: 'muted' }, 'Sin modelo')));
+      h('td', null, x.nivel ? h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + x.nivel }), ESTADO[x.nivel]) : h('span', { className: 'muted' }, x.v.sinFull && !(u.hayContado > 0) ? 'Falta conteo (' + n(x.v.stockPublicadoML) + ' u publicadas)' : 'Sin modelo')));
   };
   const cab = h('thead', null, h('tr', null, ['Familia / SKU', 'FULL', 'Rodríguez Peña', 'Flex', 'En camino', 'Total', 'Mín / Máx', 'Pedir', 'Alcanza', 'Estado'].map(c => h('th', { key: c }, c))));
   return h('section', { className: 'hoy-bloque' },
