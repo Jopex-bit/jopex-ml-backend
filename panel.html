@@ -5159,17 +5159,23 @@ function calcularUbicacionesStock(p) {
   const flexActivo = !!(flexCorte || flexDesdeMov);
   const flexDesde = flexCorte || flexDesdeMov;
   const ventasFlexDesde = !flexActivo ? 0 : (p.ventasDiariasFlex || []).filter(d => d.fecha > flexCorte).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  // Las ventas por Mercado Envíos también las despacha el courier de Flex (Novaflex) desde su depósito
+  // (dato del usuario, 17/12/2026): desde que arrancó Flex para el SKU salen de Flex, no de Rodríguez Peña.
+  const esMEdeFlex = d => flexActivo && d.fecha >= flexDesde;
+  const ventasMEFlexDesde = !flexActivo ? 0 : (p.ventasDiariasPropias || []).filter(d => d.fecha > flexCorte && esMEdeFlex(d)).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   // Un envío a Flex "en camino" ya salió de tu depósito pero todavía no está en el depósito del courier.
   const enCaminoAFlex = movs.filter(m => m.tipo !== 'devolucion' && m.estado === 'enCamino').reduce((t, m) => t + (Number(m.unidades) || 0), 0);
   const movFlexNeto = movs.filter(m => m.fecha > flexCorte && m.estado !== 'enCamino').reduce((t, m) => t + signo(m), 0);
-  const flexStock = flexActivo ? Math.max(0, flexBase + movFlexNeto - ventasFlexDesde) : 0;
-  const flexDescuadre = flexActivo && flexBase + movFlexNeto - ventasFlexDesde < 0 ? flexBase + movFlexNeto - ventasFlexDesde : 0;
+  const flexCuenta = flexBase + movFlexNeto - ventasFlexDesde - ventasMEFlexDesde;
+  const flexStock = flexActivo ? Math.max(0, flexCuenta) : 0;
+  const flexDescuadre = flexActivo && flexCuenta < 0 ? flexCuenta : 0;
   // Lo enviado a Flex después del conteo propio ya no está en tu depósito.
   const salidasAFlexDesdeConteo = movs.filter(m => !fechaBase || new Date(m.fecha + 'T00:00:00') > fechaBase).reduce((t, m) => t + signo(m), 0);
-  // Las ventas por Mercado Envíos tradicional salen de Rodríguez Peña: se descuentan las posteriores al
-  // conteo (las anteriores ya están dentro de lo contado). Sin conteo con fecha no hay de dónde partir.
+  // Las ventas por Mercado Envíos tradicional salen de Rodríguez Peña solo antes de que arranque Flex para el SKU
+  // (después las despacha Novaflex, arriba): se descuentan las posteriores al conteo (las anteriores ya están
+  // dentro de lo contado). Sin conteo con fecha no hay de dónde partir.
   const hayConteoRP = p.stockFisicoBase !== '' && p.stockFisicoBase != null && !!p.fechaConteoBase;
-  const ventasMEDesdeConteo = !hayConteoRP ? 0 : (p.ventasDiariasPropias || []).filter(d => d.fecha > p.fechaConteoBase).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  const ventasMEDesdeConteo = !hayConteoRP ? 0 : (p.ventasDiariasPropias || []).filter(d => d.fecha > p.fechaConteoBase && !esMEdeFlex(d)).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   const depositoCuenta = (Number(p.stockFisicoBase) || 0) + llegadasDespuesDelConteo - salidasAFlexDesdeConteo - salidasAFullDesdeConteo - ventasMEDesdeConteo;
   const enDepositoPropio = Math.max(0, depositoCuenta);
   // Si salió más de lo que el panel tiene en Rodríguez Peña, se avisa (conteo viejo o envío mal cargado).
@@ -5178,7 +5184,8 @@ function calcularUbicacionesStock(p) {
   const hace30 = new Date(hoy.getTime() - 30 * 86400000).toISOString().slice(0, 10);
   const inicioFlex = flexDesde && flexDesde > hace30 ? flexDesde : hace30;
   const diasFlexObs = Math.max(7, Math.round((hoy - new Date(inicioFlex + 'T00:00:00')) / 86400000));
-  const vendidasFlexRecientes = (p.ventasDiariasFlex || []).filter(d => d.fecha >= inicioFlex).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  // El ritmo de salida del depósito Flex suma las ventas Flex y las de Mercado Envíos que despacha el courier.
+  const vendidasFlexRecientes = [...(p.ventasDiariasFlex || []), ...(flexActivo ? (p.ventasDiariasPropias || []).filter(esMEdeFlex) : [])].filter(d => d.fecha >= inicioFlex).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   const ritmoFlex = flexActivo ? vendidasFlexRecientes / diasFlexObs : 0;
   const flexDiasCob = Number(p.flexDiasCobertura) || 15;
   const flexObjetivo = Math.ceil(ritmoFlex * flexDiasCob);
@@ -5227,6 +5234,7 @@ function calcularUbicacionesStock(p) {
     flexBase,
     movFlexNeto,
     ventasFlexDesde,
+    ventasMEFlexDesde,
     enCaminoAFlex,
     flexDescuadre,
     flexDesde,
@@ -5625,17 +5633,18 @@ function UbicacionesStock({ seleccionado, famSel, setCampo }) {
                 base: seleccionado.flexConteo,
                 terminos: [
                   { valor: u.movFlexNeto, etiqueta: 'de envíos y devoluciones' },
-                  { valor: -u.ventasFlexDesde, etiqueta: 'vendidas' }
+                  { valor: -u.ventasFlexDesde, etiqueta: 'vendidas por Flex' },
+                  { valor: -(u.ventasMEFlexDesde || 0), etiqueta: 'vendidas por Mercado Envíos' }
                 ],
                 total: u.flexStock
               }),
               h('div', { className: 'ubic-sub' },
                 u.ritmoFlex > 0
-                  ? 'Vendés ' + (Math.round(u.ritmoFlex * 10) / 10) + ' u/día por Flex: alcanza para ' + u.flexAlcanzaDias + ' días.'
-                  : 'Todavía no hay ventas por Flex.'),
+                  ? 'Salen ' + (Math.round(u.ritmoFlex * 10) / 10) + ' u/día del depósito Flex (ventas Flex y Mercado Envíos): alcanza para ' + u.flexAlcanzaDias + ' días.'
+                  : 'Todavía no hay ventas que salgan del depósito Flex.'),
               u.flexAReponer > 0 && h('div', { className: 'ubic-sub' }, h('b', null, 'Reponer ' + u.flexAReponer + ' u'), ' para tener ' + u.flexDiasCob + ' días.'),
               u.flexDescuadre < 0 && h('div', { className: 'ubic-sub aviso-texto' },
-                'Las ventas Flex superan lo enviado en ' + Math.abs(u.flexDescuadre) + ' u: falta cargar un envío o el conteo del courier está desactualizado.')),
+                'Las ventas (Flex y Mercado Envíos) superan lo enviado en ' + Math.abs(u.flexDescuadre) + ' u: falta cargar un envío o el conteo del courier está desactualizado.')),
         conteoFlex)),
     h('div', { className: 'ubic-transito-row' },
       h(FilaUbicacionSecundaria, { titulo: 'En tránsito (importación)', valor: u.ordenesEnTransito }),
@@ -5691,7 +5700,7 @@ function StockFamiliaML({ famSel, flexLocal }) {
     h('div', { className: 'table-section-header' }, h('h2', null, 'Stock publicado en Mercado Libre'),
       h('span', { className: 'muted' }, 'Flex en el panel: ' + flexLocal + ' u')),
     h('div', { className: 'sub-empty', style: { margin: '0 16px 8px' } },
-      'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca. Solo descuentan las ventas con código Flex: las de Mercado Envíos salen de Rodríguez Peña.'),
+      'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca. Descuentan las ventas con código Flex y las de Mercado Envíos (las despacha Novaflex desde el mismo depósito); las de FULL no.'),
     h('div', { className: 'repo-form' },
       h('label', { className: 'fam-check' }, h('input', { type: 'checkbox', checked: !!cfg.activo, onChange: ev => setCfg('activo', ev.target.checked) }), ' Actualizar automático después de cada venta'),
       h('label', null, 'Margen de seguridad (u)', h('input', { type: 'number', min: 0, value: cfg.margen || 0, onChange: ev => setCfg('margen', Math.max(0, Number(ev.target.value) || 0)) })),
@@ -5731,7 +5740,7 @@ function TransitoStock({ p, r, updateEnvio, updateMovFlex, famSel, addReposicion
   const aFlex = (p.movimientosFlex || []).filter(m => m.tipo === 'envio' && m.estado === 'enCamino' && Number(m.unidades) > 0);
   // Reposiciones a FULL cargadas en esta sección (varias por lote, no atadas a un lote).
   const aFullMov = (p.movimientosFull || []).filter(m => Number(m.unidades) > 0 && m.estado !== 'llego' && !(m.fechaLlegada && f(m.fechaLlegada) <= hoy));
-  const [nueva, setNueva] = React.useState(() => ({ destino: 'FULL', unidades: '', courier: 'Andreani', tracking: '', fecha: hoyLocalIso() }));
+  const [nueva, setNueva] = React.useState(() => ({ destino: 'FULL', unidades: '', courier: 'Andreani', tracking: '', nota: '', fecha: hoyLocalIso() }));
   const setN = (k, v) => setNueva(x => ({ ...x, [k]: v }));
   const nUnid = Number(nueva.unidades) || 0;
   const disponibleRP = calcularUbicacionesStock(p).enDepositoPropio;
@@ -5741,9 +5750,10 @@ function TransitoStock({ p, r, updateEnvio, updateMovFlex, famSel, addReposicion
     h('label', null, 'Courier', h('input', { type: 'text', value: nueva.courier, onChange: ev => setN('courier', ev.target.value) })),
     h('label', null, 'Nº de seguimiento', h('input', { type: 'text', value: nueva.tracking, onChange: ev => setN('tracking', ev.target.value), placeholder: 'se puede cargar después' })),
     h('label', null, 'Despachado el', h('input', { type: 'date', value: nueva.fecha, onChange: ev => setN('fecha', ev.target.value) })),
+    h('label', null, 'Nota', h('input', { type: 'text', value: nueva.nota || '', onChange: ev => setN('nota', ev.target.value), placeholder: 'ej: mismo paquete que…' })),
     h('button', { type: 'button', className: 'add-btn', disabled: !(nUnid > 0) || !nueva.fecha, onClick: () => {
       addReposicion(p.id, { ...nueva, unidades: String(nUnid) });
-      setNueva({ destino: nueva.destino, unidades: '', courier: nueva.courier, tracking: '', fecha: hoyLocalIso() });
+      setNueva({ destino: nueva.destino, unidades: '', courier: nueva.courier, tracking: '', nota: '', fecha: hoyLocalIso() });
     } }, 'Agregar reposición'),
     disponibleRP != null && nUnid > disponibleRP && h('div', { className: 'repo-aviso' },
       'Ojo: en Rodríguez Peña el panel tiene ' + disponibleRP + ' u y estás mandando ' + nUnid + '. Si es correcto, actualizá el conteo del depósito.'));
@@ -5790,7 +5800,7 @@ function TransitoStock({ p, r, updateEnvio, updateMovFlex, famSel, addReposicion
           h('td', null, '')))
         .concat(aFullMov.map(m => h('tr', { key: 'u' + m.id },
           h('td', null, 'FULL'),
-          h('td', null, m.unidades),
+          h('td', null, m.unidades, m.nota && h('div', { className: 'muted' }, m.nota)),
           celda(input('text', m.courier, v => updateMovFull(p.id, m.id, 'courier', v))),
           celda(input('text', m.tracking, v => updateMovFull(p.id, m.id, 'tracking', v), 'nº de seguimiento')),
           h('td', null, (m.courier || '').trim().toLowerCase() === 'andreani'
@@ -5803,7 +5813,7 @@ function TransitoStock({ p, r, updateEnvio, updateMovFlex, famSel, addReposicion
             h('button', { type: 'button', className: 'link-btn', onClick: () => removeMovFull(p.id, m.id) }, 'Quitar')))))
         .concat(aFlex.map(m => h('tr', { key: 'x' + m.id },
           h('td', null, 'Flex'),
-          h('td', null, m.unidades),
+          h('td', null, m.unidades, m.nota && h('div', { className: 'muted' }, m.nota)),
           celda(input('text', m.courier, v => updateMovFlex(p.id, m.id, 'courier', v))),
           celda(input('text', m.tracking, v => updateMovFlex(p.id, m.id, 'tracking', v), 'nº de seguimiento')),
           h('td', null, link(m.courier, m.tracking)),
@@ -6177,12 +6187,12 @@ function StockPanel({
     if (d.destino === 'Flex') {
       setProductos(prev => prev.map(p => p.id !== prodId ? p : {
         ...p,
-        movimientosFlex: [...(p.movimientosFlex || []), { id: `mf${Date.now()}`, fecha: d.fecha, tipo: 'envio', unidades: d.unidades, nota: '', estado: 'enCamino', courier: d.courier || '', tracking: d.tracking || '' }]
+        movimientosFlex: [...(p.movimientosFlex || []), { id: `mf${Date.now()}`, fecha: d.fecha, tipo: 'envio', unidades: d.unidades, nota: d.nota || '', estado: 'enCamino', courier: d.courier || '', tracking: d.tracking || '' }]
       }));
     } else {
       setProductos(prev => prev.map(p => p.id !== prodId ? p : {
         ...p,
-        movimientosFull: [...(p.movimientosFull || []), { id: `mfu${Date.now()}`, fecha: d.fecha, unidades: d.unidades, courier: d.courier || 'Andreani', tracking: d.tracking || '', estado: 'enCamino', fechaLlegada: '' }]
+        movimientosFull: [...(p.movimientosFull || []), { id: `mfu${Date.now()}`, fecha: d.fecha, unidades: d.unidades, courier: d.courier || 'Andreani', tracking: d.tracking || '', nota: d.nota || '', estado: 'enCamino', fechaLlegada: '' }]
       }));
     }
   };

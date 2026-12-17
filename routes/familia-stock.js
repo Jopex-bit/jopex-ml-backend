@@ -12,14 +12,15 @@ const axios = require('axios');
 //   - Se actualiza automático después de cada venta.
 //
 // Cálculo (la misma regla que el panel, módulo Stock > tarjeta Flex):
-//   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas Flex
+//   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas Flex y Mercado Envíos
 //          (ventas en collares: pack x2 = 2, pack x3 = 3) − margen
 //   Publicado por SKU = piso(Flex / unidades del pack)
 // De qué depósito sale cada venta lo define el código de ML (logistic_type del envío), el mismo
 // que usa el bot (regla del usuario, 30/11/2026):
 //   self_service -> Flex · fulfillment -> FULL · el resto (drop_off, xd_drop_off,
-//   cross_docking: Mercado Envíos tradicional) -> Rodríguez Peña (se descuenta en el panel).
-// Por eso acá solo se descuentan las self_service.
+//   cross_docking: Mercado Envíos tradicional) -> también Flex: las despacha Novaflex desde el
+//   mismo depósito (dato del usuario, 17/12/2026).
+// Por eso acá se descuentan todas las ventas menos las de FULL (y las que todavía no tienen código).
 // El stock de FULL no se toca nunca. Si una publicación tiene FULL y además depósito
 // propio (convivencia FULL + Flex), se actualiza SOLO el depósito propio, por producto
 // de ML: /user-products/{id}/stock/type/selling_address.
@@ -115,7 +116,8 @@ module.exports = (app) => {
     try { await app.locals.enviarTelegram(texto); } catch (e) { console.error('[familia-stock] Telegram:', e.message); }
   }
 
-  // Ventas Flex (pagadas, código self_service) de la familia desde una fecha, en unidades físicas.
+  // Ventas que salen del depósito Flex (pagadas; código self_service o Mercado Envíos, no FULL)
+  // de la familia desde una fecha, en unidades físicas.
   async function ventasFlex(c, miembros, desde, inclusivo) {
     const fac = {};
     miembros.forEach(m => { fac[m.id] = m.factor; });
@@ -147,11 +149,11 @@ module.exports = (app) => {
         const s = (await axios.get(`${c.API}/shipments/${sid}`, c.auth)).data || {};
         cache[sid] = s.logistic_type || 'sin_dato';
       }
-      if (cache[sid] !== 'self_service') continue;
+      if (cache[sid] === 'fulfillment' || cache[sid] === 'sin_dato') continue;
       its.forEach(it => {
         const u = num(it.quantity) * fac[it.item.id];
         unidades += u;
-        detalle.push({ dia, orden: o.id, item: it.item.id, cant: num(it.quantity), unidades: u });
+        detalle.push({ dia, orden: o.id, item: it.item.id, cant: num(it.quantity), unidades: u, via: cache[sid] });
       });
     }
     await store.saveKey(CLAVE_ENVIOS, cache).catch(() => {});
@@ -254,7 +256,7 @@ module.exports = (app) => {
     const reporte = {
       familia: nombre, generado_en: new Date().toISOString(), motivo, aplicado: !!aplicar, solo_item: soloItem,
       flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, real: flexReal, margen, publicado: pool },
-      ventas_flex_detalle: v.detalle,
+      ventas_flex_detalle: v.detalle, // incluye las de Mercado Envíos (salen del mismo depósito)
       publicaciones,
     };
     if (aplicar) {
