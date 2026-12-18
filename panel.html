@@ -5632,7 +5632,7 @@ function UbicacionesStock({ seleccionado, famSel, setCampo }) {
               seleccionado.flexConteo && h(CuentaDesdeConteo, {
                 base: seleccionado.flexConteo,
                 terminos: [
-                  { valor: u.movFlexNeto, etiqueta: 'de envíos y devoluciones' },
+                  { valor: u.movFlexNeto, etiqueta: 'de envíos, devoluciones y ajustes' },
                   { valor: -u.ventasFlexDesde, etiqueta: 'vendidas por Flex' },
                   { valor: -(u.ventasMEFlexDesde || 0), etiqueta: 'vendidas por Mercado Envíos' }
                 ],
@@ -6642,8 +6642,9 @@ function StockPanel({
           (seleccionado.movimientosFlex || []).length === 0 && h('tr', { className: 'empty-row' }, h('td', { colSpan: 6 }, 'Sin movimientos — cargá cada envío que mandás al depósito del courier.')),
           (seleccionado.movimientosFlex || []).map(m => h('tr', { key: m.id },
             h('td', { className: 'editable-cell' }, h('input', { type: 'date', value: m.fecha, onChange: e => updateMovFlex(seleccionado.id, m.id, 'fecha', e.target.value) })),
-            h('td', { className: 'editable-cell' }, h('select', { value: m.tipo, onChange: e => updateMovFlex(seleccionado.id, m.id, 'tipo', e.target.value) },
-              h('option', { value: 'envio' }, 'Envío a Flex'), h('option', { value: 'devolucion' }, 'Devolución a mi depósito'))),
+            h('td', { className: 'editable-cell' }, h('select', { value: m.tipo, onChange: e => { const v = e.target.value; updateMovFlex(seleccionado.id, m.id, 'tipo', v); if (v !== 'envio') updateMovFlex(seleccionado.id, m.id, 'estado', 'llego'); } },
+              h('option', { value: 'envio' }, 'Envío a Flex'), h('option', { value: 'devolucion' }, 'Devolución a mi depósito'),
+              h('option', { value: 'ajuste' }, 'Venta despachada desde mi depósito'))),
             h('td', { className: 'editable-cell' }, h('input', { type: 'number', value: m.unidades, onChange: e => updateMovFlex(seleccionado.id, m.id, 'unidades', e.target.value) })),
             h('td', { className: 'editable-cell' }, m.tipo === 'envio' ? h('select', { value: m.estado === 'enCamino' ? 'enCamino' : 'llego', onChange: e => updateMovFlex(seleccionado.id, m.id, 'estado', e.target.value) },
               h('option', { value: 'enCamino' }, 'En camino'), h('option', { value: 'llego' }, 'Ya llegó')) : '—'),
@@ -9135,6 +9136,8 @@ function CostosEnvioPanel(props) {
   const [pegado, setPegado] = React.useState('');
   // Cobros reales de Novaflex (renglones del reporte + qué se cobró de cada pedido): ver más abajo.
   const [cobros, setCobros] = React.useState(() => envLeer('jopex_novaflex_cobros', []));
+  // Ventas por Mercado Envíos que despachaste vos (no Novaflex): no entran en sus cobros ni en la previsión.
+  const [propios, setPropios] = React.useState(() => envLeer('jopex_novaflex_propios', {}));
   const formVacio = () => ({ id: null, fecha: envHoy(), importe: '', nota: '', sel: {}, renglones: [{ concepto: 'envio', desde: '', hasta: '', cantidad: '', detalle: '', importe: '' }] });
   const [form, setForm] = React.useState(null);
   const [abierto, setAbierto] = React.useState(null);
@@ -9144,6 +9147,7 @@ function CostosEnvioPanel(props) {
   // Pre-liquidación para mandarle a Novaflex: por defecto, la última semana completa (lunes a domingo).
   const [preRango, setPreRango] = React.useState(() => { const l = envSumar(envLunes(envHoy()), -7); return { desde: l, hasta: envSumar(l, 6) }; });
   React.useEffect(() => { try { window.localStorage.setItem('jopex_novaflex_cobros', JSON.stringify(cobros)); } catch (e) {} }, [cobros]);
+  React.useEffect(() => { try { window.localStorage.setItem('jopex_novaflex_propios', JSON.stringify(propios)); } catch (e) {} }, [propios]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_desde', JSON.stringify(desde)); } catch (e) {} }, [desde]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_cp_zonas', JSON.stringify(cpZonas)); } catch (e) {} }, [cpZonas]);
   React.useEffect(() => { try { window.localStorage.setItem('jopex_envios_zona_manual', JSON.stringify(manual)); } catch (e) {} }, [manual]);
@@ -9173,7 +9177,9 @@ function CostosEnvioPanel(props) {
   // Las ventas FULL las arma Mercado Libre y no entran.
   const ME_DESPACHADO = ['shipped', 'delivered', 'not_delivered'];
   const extraDe = (e, via) => ({ e, via, extra: true, cancelada: e.estado === 'cancelled', zona: null, fuente: '', tarifa: 0, total: NOVAFLEX_EMPAQUETADO, credito: { monto: 0 } });
-  const filasME = ((data && data.envios_me) || []).filter(e => e.estado === 'cancelled' || ME_DESPACHADO.includes(e.estado)).map(e => extraDe(e, 'me'));
+  const esPropio = e => !!propios[String(e.envio_id)];
+  const filasME = ((data && data.envios_me) || []).filter(e => !esPropio(e) && (e.estado === 'cancelled' || ME_DESPACHADO.includes(e.estado))).map(e => extraDe(e, 'me'));
+  const mePropios = ((data && data.envios_me) || []).filter(esPropio);
   const filasCancFlex = filas.filter(f => f.e.estado === 'cancelled').map(f => extraDe(f.e, 'flex'));
   const extras = filasME.concat(filasCancFlex);
   const meDespachados = filasME.filter(f => !f.cancelada);
@@ -9574,6 +9580,22 @@ function CostosEnvioPanel(props) {
           h(EnvCopiarBtn, { texto: preTexto, etiqueta: 'Copiar pre-liquidación' })),
         preSinZona > 0 && h('div', { className: 'competencia-error' }, preSinZona + ' envío(s) sin zona: asignala antes de mandarla.'),
         h('pre', { className: 'env-pre-liq', style: { whiteSpace: 'pre-wrap', fontSize: 12, margin: 0, padding: 10, border: '1px solid var(--border, #333)', borderRadius: 8 } }, preTexto)),
+      h('details', { className: 'env-plegable env-propios' }, h('summary', null, 'Ventas por Mercado Envíos que despachaste vos' + (mePropios.length ? ' (' + mePropios.length + ')' : '')),
+        h('p', { className: 'lineas-hint' }, 'Si una venta por Mercado Envíos la despachaste vos y no Novaflex, marcala acá: sale de la previsión, de la pre-liquidación y de los cobros, para que no te la cobren. En Stock, cargá en el SKU un ajuste "Venta despachada desde mi depósito" por las unidades, así salen de Rodríguez Peña y no de Flex.'),
+        h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
+          h('thead', null, h('tr', null, ['Venta', 'Fecha', 'Productos', 'Estado', 'Nota', ''].map((c, i) => h('th', { key: i }, c)))),
+          h('tbody', null, ((data && data.envios_me) || []).filter(e => e.estado !== 'cancelled' && (esPropio(e) || !cobroE[String(e.envio_id)])).sort((a, b) => String(b.dia_venta || '').localeCompare(String(a.dia_venta || ''))).slice(0, 30).map(e => {
+            const id = String(e.envio_id), pr = propios[id];
+            return h('tr', { key: 'p' + id, style: pr ? null : { opacity: 0.8 } },
+              h('td', null, linkVenta(e)),
+              h('td', null, envDM(e.dia_venta)),
+              h('td', null, (e.productos || []).map(x => (x.cant || x[1] || 1) + ' × ' + (x.sku || x[0] || '')).join(', ') || '—'),
+              h('td', null, pr ? h('b', null, 'La despachaste vos') : 'Novaflex'),
+              h('td', null, pr ? h('input', { type: 'text', value: pr.nota || '', placeholder: 'motivo', onChange: ev => setPropios(m => ({ ...m, [id]: { ...m[id], nota: ev.target.value } })) }) : ''),
+              h('td', null, pr
+                ? h('button', { type: 'button', className: 'link-btn', onClick: () => setPropios(m => { const n = { ...m }; delete n[id]; return n; }) }, 'Deshacer')
+                : h('button', { type: 'button', className: 'link-btn', onClick: () => setPropios(m => ({ ...m, [id]: { fecha: envHoy(), nota: '' } })) }, 'La despaché yo')));
+          }))))),
       aviso && h('div', { className: 'data-note', style: { borderColor: 'var(--amber-glow)' } }, aviso),
       !form && h('button', { type: 'button', className: 'add-btn', onClick: () => { setForm(formVacio()); setAviso(''); } }, '+ Cargar un cobro de Novaflex'),
       form && h('div', { className: 'data-note' },
@@ -9823,6 +9845,7 @@ const CLAVES_RESPALDO = [
   'jopex_envios_zona_manual',
   'jopex_envios_desde',
   'jopex_novaflex_cobros',
+  'jopex_novaflex_propios',
   'jopex_familias_stock_cfg',
   'jopex_costos_efectivos',
   'jopex_costos_unidad',
