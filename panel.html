@@ -9116,7 +9116,7 @@ function DashboardPanel({ productosCosto, seleccion, irA, titulo }) {
           fila('pv', 'Paga el vendedor (costo a tu cargo)', h('b', null, paga.vendedor)),
           paga.sinDato > 0 && fila('ps', 'Sin dato', h('b', null, paga.sinDato)),
           canal.flex > 0 && h(React.Fragment, null,
-            h('h3', { className: 'hoy-sub' }, 'Costo estimado Novaflex (envíos Flex)'),
+            h('h3', { className: 'hoy-sub' }, 'Costo Novaflex de las ventas del período (gasto del período, no lo que debés: eso está en Flex → Debo a Novaflex)'),
             Object.keys(novaflex.zonas).length
               ? Object.entries(novaflex.zonas).map(([zona, d]) => fila('nz-' + zona, zona,
                 h('span', null, h('b', null, d.cantidad), ' · ' + dm(Math.round(d.costo)))))
@@ -9573,6 +9573,13 @@ function CostosEnvioPanel(props) {
   const enCamino = otros.filter(f => ['shipped', 'ready_to_ship', 'handling'].includes(f.e.estado));
   const enCaminoMonto = enCamino.reduce((t, f) => t + (f.total || 0), 0);
   const ultimoCobro = cobrosOrd[0];
+  // Tres números que cierran (especificación 21/12): Debo = costo del período − lo ya liquidado de ese costo.
+  // Costo del período = envíos Flex entregados (tarifa + empaquetado) + empaquetado de Mercado Envíos
+  // despachados por Novaflex + empaquetado de canceladas que Novaflex llegó a armar (si las cobró).
+  const cancCobradas = extras.filter(f => f.cancelada && cobroE[String(f.e.envio_id)]).length;
+  const costoPeriodo = aPagar + meDespachados.length * NOVAFLEX_EMPAQUETADO + cancCobradas * NOVAFLEX_EMPAQUETADO;
+  const liqPeriodo = costoPeriodo - proximo;
+  const pendDe = f => { const sid = String(f.e.envio_id); return (cobroT[sid] ? 0 : (f.tarifa || 0)) + (cobroE[sid] || f.total == null ? 0 : NOVAFLEX_EMPAQUETADO); };
 
   // ---- Pre-liquidación: lo que el panel espera que Novaflex cobre en un período, para mandárselo antes ----
   // Solo lo que todavía no está en ningún cobro. Envíos Flex por fecha de entrega; empaquetado de
@@ -9743,28 +9750,38 @@ function CostosEnvioPanel(props) {
   const tablaPagar = h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
     h('thead', null, h('tr', null, ['Entrega', 'Venta', 'Localidad', 'Zona', 'A pagar', 'Estado'].map(c => h('th', { key: c }, c)))),
     h('tbody', null, semanas.flatMap(s => {
-      const sub = s.filas.reduce((t, f) => t + (f.total || 0), 0);
+      // Lo que falta pagar de la semana (las semanas pagadas no suman). Los envíos con el empaquetado ya
+      // liquidado y la tarifa pendiente ("Falta envío") van plegados en un renglón.
+      const pagadaS = semanaPagada(s);
+      const sub = pagadaS ? s.filas.reduce((t, f) => t + (f.total || 0), 0) : s.filas.reduce((t, f) => t + pendDe(f), 0);
+      const parciales = s.filas.filter(f => { const sid = String(f.e.envio_id); return f.total != null && !cobroT[sid] && cobroE[sid]; });
+      const verParc = semAbiertas['p' + s.lunes];
       const faltan = s.filas.filter(f => f.total == null).length;
       const pagada = semanaPagada(s);
       const abierta = !pagada || semAbiertas[s.lunes];
-      const titulo = (pagada ? (abierta ? '▾ ' : '▸ ') : '') + 'Semana del ' + envDM(s.lunes) + ' al ' + envDM(envSumar(s.lunes, 6)) + ' · ' + s.filas.length + ' envío(s)' + (faltan ? ' · ' + faltan + ' sin zona' : '') + (pagada ? ' · liquidada' : '');
+      const titulo = (pagada ? (abierta ? '▾ ' : '▸ ') : '') + 'Semana del ' + envDM(s.lunes) + ' al ' + envDM(envSumar(s.lunes, 6)) + ' · ' + s.filas.length + ' envío(s)' + (faltan ? ' · ' + faltan + ' sin zona' : '') + (pagada ? ' · liquidada' : ' · falta pagar');
       const filaSemana = h('tr', { key: 'sem' + s.lunes, className: 'env-subtotal' + (pagada ? ' env-sem-plegada' : ''), onClick: pagada ? () => setSemAbiertas(a => ({ ...a, [s.lunes]: !a[s.lunes] })) : undefined },
         h('td', { colSpan: 4 }, titulo),
         h('td', { className: 'num' }, money(sub)),
         h('td', null, pagada ? h('span', null, h('span', { className: 'hoy-punto hoy-punto-green' }), 'Pagada') : ''));
+      const filaParc = parciales.length > 0 && !pagadaS && h('tr', { key: 'parc' + s.lunes, className: 'env-sem-plegada', onClick: () => setSemAbiertas(a => ({ ...a, ['p' + s.lunes]: !a['p' + s.lunes] })) },
+        h('td', { colSpan: 4 }, (verParc ? '▾ ' : '▸ ') + parciales.length + ' envío(s) con el empaquetado ya pagado: falta liquidar la tarifa'),
+        h('td', { className: 'num' }, money(parciales.reduce((t, f) => t + pendDe(f), 0))),
+        h('td', null, h('span', null, h('span', { className: 'hoy-punto hoy-punto-amber' }), 'Falta envío')));
+      const visibles = s.filas.filter(f => pagadaS || verParc || !parciales.includes(f));
       return [
-        ...(abierta ? s.filas.map(f => h('tr', { key: f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
+        ...(abierta ? [filaParc].filter(Boolean).concat(visibles.map(f => h('tr', { key: f.e.envio_id, className: f.total == null ? 'env-falta' : '' },
           h('td', null, envDM(f.e.dia_entrega)),
           h('td', null, ventaCorta(f.e)),
           h('td', null, (f.e.localidad || '—') + (f.e.barrio && envNorm(f.e.barrio) !== envNorm(f.e.localidad) ? ' · ' + f.e.barrio : '')),
           h('td', null, zonaCelda(f)),
           h('td', { className: 'num', title: f.tarifa != null ? 'Tarifa ' + money(f.tarifa) + ' + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) : '' }, f.total != null ? h('strong', null, money(f.total)) : '—'),
-          h('td', null, estadoCobro(f)))) : []),
+          h('td', null, estadoCobro(f))))) : []),
         filaSemana
       ];
     }), entregados.length > 0 && h('tr', { className: 'env-total' },
-      h('td', { colSpan: 4 }, 'Total a pagar a Novaflex · ' + conZona + ' envío(s)'),
-      h('td', { className: 'num' }, money(aPagar)),
+      h('td', { colSpan: 4 }, 'Falta pagar de los envíos Flex (sin las semanas pagadas)'),
+      h('td', { className: 'num' }, money(entregados.reduce((t, f) => t + pendDe(f), 0))),
       h('td', null, '')))));
 
   // ---- Para despachar hoy: ventas Flex pagadas que todavía no salieron ----
@@ -9834,10 +9851,9 @@ function CostosEnvioPanel(props) {
       porDespachar.length ? tablaDespachar : h('div', { className: 'sub-empty' }, 'No hay ventas Flex esperando despacho.'),
       porDespachar.length > 0 && h('div', { className: 'muted hoy-nota' }, '"Copiar texto" copia el mensaje para el mensajero (SKU y unidades, sin datos del comprador): pegalo como pie de foto de la etiqueta. Es el mismo texto que trae el aviso de Telegram.')),
     data && prev && h('div', { className: 'kpi-row dash-kpis' },
-      kpi('Costo Flex según el panel', money(aPagar), entregados.length + ' envío(s) entregado(s) desde el ' + envDM(desde) + ': tarifa por zona + empaquetado', sinZona.length ? 'red' : 'blue'),
-      kpi('Liquidado por Novaflex', money(totCobrado), cobros.length + ' liquidación(es) cargada(s)' + (ultimoCobro ? ' · última ' + envDM(ultimoCobro.fecha) : ''), 'blue'),
-      kpi('Saldo a pagar (previsión)', money(proximo), 'envíos ' + money(proxTarifa) + ' + empaquetado ' + money(proxEmpaq) + ' · ' + pend.length + ' pedido(s) sin liquidar' + (pendME ? ' (' + pendME + ' por Mercado Envíos, solo empaquetado)' : '') + (pendSinZona ? ' · ' + pendSinZona + ' sin zona' : ''), pendSinZona ? 'red' : 'amber'),
-      kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) todavía sin entregar: se suman al entregarse', 'blue')),
+      kpi('Debo a Novaflex', money(proximo), 'costo del período ' + money(costoPeriodo) + ' − ya liquidado ' + money(liqPeriodo) + ' · ' + pend.length + ' pedido(s)' + (pendSinZona ? ' · ' + pendSinZona + ' sin zona' : ''), pendSinZona ? 'red' : 'amber'),
+      kpi('Pagado', money(totCobrado), cobros.length + ' liquidación(es)' + (ultimoCobro ? ' · última ' + envDM(ultimoCobro.fecha) : '') + (Math.abs(totCobrado - liqPeriodo) >= 1 ? ' · ' + (totCobrado > liqPeriodo ? money(totCobrado - liqPeriodo) + ' corresponden a envíos anteriores al ' + envDM(desde) + ' o a diferencias de cobro' : 'el panel estima ' + money(liqPeriodo - totCobrado) + ' más de lo cobrado') : ''), 'blue'),
+      kpi('En camino', money(enCaminoMonto), enCamino.length + ' envío(s) sin entregar: se suman al entregarse', 'blue')),
     h('details', { className: 'env-plegable' }, h('summary', null, 'Tarifas vigentes de Novaflex'),
       h('div', { className: 'lineas-hint' }, 'Sin IVA, desde el 07/12/2026: ' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS[z])).join(' · ') + ' · + empaquetado ' + money(NOVAFLEX_EMPAQUETADO) + ' por envío. Las ventas anteriores al 07/12 usan la lista previa (' + NOVAFLEX_ZONAS.map(z => z + ' ' + money(NOVAFLEX_TARIFAS_HIST[1].tarifas[z])).join(' · ') + '). Se cuentan los envíos entregados, agrupados por semana (lunes a domingo) según la fecha de entrega. Las ventas por Mercado Envíos que despacha Novaflex pagan solo el empaquetado (por fecha de despacho); las FULL no pagan nada.')),
     data && prev && h('details', { className: 'env-plegable' }, h('summary', null, 'Protocolo de control de cada liquidación (6 pasos)'),
