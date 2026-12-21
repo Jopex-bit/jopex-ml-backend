@@ -6068,6 +6068,47 @@ async function traerStockML(cfg, productos) {
 // Una fila por familia (o SKU suelto): dónde está cada unidad, el total, Mín/Máx, cuánto pedir y
 // para cuántos días alcanza al ritmo del modelo. Usa los mismos cálculos que la ficha de cada
 // familia (calcularUbicacionesStock y calcularModeloStock): no hay otra cuenta.
+// Ficha de la familia en Stock (especificación 21/12, sección 6): arriba lo que importa en una línea y
+// cuatro cajas (FULL · R. Peña · Flex · En camino); las cuentas, publicaciones y lotes quedan plegados.
+function FichaStockResumen({ v, r, nombre, onVerDetalle }) {
+  const h = React.createElement;
+  let u = null;
+  try { u = calcularUbicacionesStock(v); } catch (e) { u = null; }
+  if (!u) return null;
+  const est = r ? estadoStockDe(v, r) : null;
+  const n = x => Number(x || 0).toLocaleString('es-AR');
+  const desde = cuSumDia(cuHoy(), -30);
+  const fullDia = (v.ventasControl || []).filter(d => d.fecha >= desde).reduce((t, d) => t + (Number(d.full) || 0), 0) / 30;
+  const diasFull = fullDia > 0 ? Math.floor(u.stockFull / fullDia) : null;
+  const hoy = cuHoy();
+  const llegadas = [];
+  (v.envios || []).forEach(e => { if (Number(e.cantidad) > 0 && e.fechaLlegadaDeposito && e.fechaLlegadaDeposito > hoy) llegadas.push(e.fechaLlegadaDeposito); });
+  (v.movimientosFull || []).forEach(m => { if (m.fechaLlegada && m.fechaLlegada > hoy) llegadas.push(m.fechaLlegada); });
+  const llega = llegadas.sort()[0] || null;
+  const caja = (titulo, valor, linea, accion, aviso) => h('div', { className: 'stk-caja' + (aviso ? ' stk-caja-aviso' : '') },
+    h('div', { className: 'stk-caja-tit' }, titulo),
+    h('div', { className: 'stk-caja-num' }, n(valor) + ' u'),
+    linea && h('div', { className: 'stk-caja-lin' }, linea),
+    accion);
+  const faltanRP = u.depositoFaltante < 0 ? -u.depositoFaltante : 0;
+  const faltanFam = u.descuadre < 0 ? -u.descuadre : 0;
+  const btn = (t) => h('button', { type: 'button', className: 'link-btn', onClick: onVerDetalle }, t);
+  return h('div', { className: 'stk-ficha' },
+    h('div', { className: 'stk-ficha-top' },
+      h('h3', { className: 'costo-card-title', style: { margin: 0 } }, nombre),
+      est && est.nivel === 'red' && h('span', { className: 'stk-pedir' }, est.palabra + (r.capitalAInvertir > 0 ? ' ≈ US$' + Math.round(r.capitalAInvertir).toLocaleString('es-AR') : ''))),
+    h('div', { className: 'stk-ficha-linea' },
+      'Disponible ', h('b', null, n(u.disponible)),
+      r ? h(React.Fragment, null, ' · Mínimo ', h('b', null, n(r.Min)), ' · Pedir ', h('b', null, n(r.cantidadAPedir)), ' · Alcanza ', h('b', null, r.alcanzaDias != null ? n(r.alcanzaDias) + ' días' : '—')) : ' · sin modelo (faltan ventas o envíos)',
+      est && h('span', null, ' ', h('span', { className: 'hoy-punto hoy-punto-' + est.nivel }), est.palabra)),
+    faltanFam > 0 && h('div', { className: 'stk-aviso' }, '⚠ La familia no cierra: faltan ' + n(faltanFam) + ' u entre lo recibido, lo vendido y lo que hay. ', btn('Ver diferencia'), ' · ', btn('Cargar conteo')),
+    h('div', { className: 'stk-cajas' },
+      caja('FULL', u.stockFull, diasFull != null ? diasFull + ' días' : 'sin ventas por FULL'),
+      caja('R. PEÑA', u.enDepositoPropio, faltanRP > 0 ? '⚠ faltan ' + n(faltanRP) : null, faltanRP > 0 ? btn('Ver diferencia') : null, faltanRP > 0),
+      caja('FLEX', u.flexStock, u.flexActivo ? (u.flexAlcanzaDias != null ? u.flexAlcanzaDias + ' días' : 'sin ventas') : 'sin Flex', u.flexDescuadre < 0 ? btn('Cargar conteo') : null, u.flexDescuadre < 0),
+      caja('EN CAMINO', u.enCaminoTotal, u.enCaminoTotal > 0 ? (llega ? 'llega ' + fmtDia(llega) : 'sin fecha de llegada') : null)));
+}
+
 function StockPorDeposito({ grupos, familias, onElegir, stockProductos, productosCosto, soloNombre }) {
   const h = React.createElement;
   const [verSinDatos, setVerSinDatos] = useState(false);
@@ -6120,6 +6161,7 @@ function StockPanel({
   const productosV = grupos.map(g => g.virtual);
   const familias = agruparFamiliasStock(grupos);
   const [solapa, setSolapa] = useState('disponible');
+  const [verDetalleStock, setVerDetalleStock] = useState(false);
   const [envioAbierto, setEnvioAbierto] = useState(null);
   const [selInterno, setSelInterno] = useState(STOCK_PRODUCTOS_INICIAL[0]?.id || null);
   // La selección del menú lateral manda; si no hay, vale la interna.
@@ -6410,11 +6452,11 @@ function StockPanel({
   }), "Agregar producto"))),
   msgStock && /*#__PURE__*/React.createElement("div", { className: "sync-ok" }, msgStock),
   errStock && /*#__PURE__*/React.createElement("div", { className: "competencia-error" }, errStock),
-  !seleccionado && h(StockPorDeposito, { grupos, familias, stockProductos: productos, productosCosto: productosCostos, onElegir: id => setSelectedId(id) }), seleccionado && /*#__PURE__*/React.createElement(React.Fragment, null, alertaSeleccionado === 'red' && rSeleccionado && /*#__PURE__*/React.createElement("div", {
+  !seleccionado && h(StockPorDeposito, { grupos, familias, stockProductos: productos, productosCosto: productosCostos, onElegir: id => setSelectedId(id) }), seleccionado && /*#__PURE__*/React.createElement(React.Fragment, null, false /* banner reemplazado por la ficha (21/12) */ && alertaSeleccionado === 'red' && rSeleccionado && /*#__PURE__*/React.createElement("div", {
     className: "alert-banner"
   }, /*#__PURE__*/React.createElement(AlertTriangle, {
     size: 18
-  }), /*#__PURE__*/React.createElement("span", null, "PEDIR — Disponible + en camino (", rSeleccionado.totalDisponible, ") está por debajo del Mínimo (", rSeleccionado.Min, ") y alcanza ", rSeleccionado.alcanzaDias, " días, menos que el plazo de reposición (", rSeleccionado.plazoReposicion, " días). Disparar pedido ya.")), alertaSeleccionado === 'amber' && rSeleccionado && /*#__PURE__*/React.createElement("div", {
+  }), /*#__PURE__*/React.createElement("span", null, "PEDIR — Disponible + en camino (", rSeleccionado.totalDisponible, ") está por debajo del Mínimo (", rSeleccionado.Min, ") y alcanza ", rSeleccionado.alcanzaDias, " días, menos que el plazo de reposición (", rSeleccionado.plazoReposicion, " días). Disparar pedido ya.")), false && alertaSeleccionado === 'amber' && rSeleccionado && /*#__PURE__*/React.createElement("div", {
     className: "alert-banner alert-banner-amber"
   }, /*#__PURE__*/React.createElement(AlertTriangle, {
     size: 18
@@ -6449,9 +6491,11 @@ function StockPanel({
     "aria-label": "Eliminar producto"
   }, /*#__PURE__*/React.createElement(Trash2, {
     size: 16
-  }))), h('div', { className: 'stock-solapas' },
+  }))), h(FichaStockResumen, { v: seleccionado, r: rSeleccionado, nombre: seleccionado._esFamilia ? seleccionado.familia : (seleccionado.sku || seleccionado.nombre), onVerDetalle: () => { setSolapa('disponible'); setVerDetalleStock(true); setTimeout(() => { try { document.querySelector('.stock-detalle-plegado').scrollIntoView({ behavior: 'smooth' }); } catch (e) {} }, 50); } }),
+  h('div', { className: 'stock-solapas' },
     [['disponible', 'Stock disponible'], ['transito', 'Stock en tránsito']].map(([k, t]) => h('button', { key: k, type: 'button', className: 'stock-solapa' + (solapa === k ? ' stock-solapa-activa' : ''), onClick: () => setSolapa(k) }, t))),
-  solapa === 'transito' ? h(TransitoStock, { p: seleccionado, r: rSeleccionado, updateEnvio, updateMovFlex, famSel, addReposicion, updateMovFull, removeMovFull }) : React.createElement(React.Fragment, null,
+  solapa === 'transito' ? h(TransitoStock, { p: seleccionado, r: rSeleccionado, updateEnvio, updateMovFlex, famSel, addReposicion, updateMovFull, removeMovFull }) : React.createElement('details', { className: 'stock-detalle-plegado', open: verDetalleStock, onToggle: e => setVerDetalleStock(e.currentTarget.open) },
+  h('summary', null, '¿De dónde sale cada número? · conteos, depósitos, publicaciones y modelo'),
   
   h(UbicacionesStock, { seleccionado, famSel, setCampo }),
   famSel && h(StockFamiliaML, { famSel, flexLocal: calcularUbicacionesStock(famSel.virtual).flexStock }),
@@ -11199,6 +11243,32 @@ function JopexPanel() {
         .hoy-actua { border-color: rgba(255,77,94,0.35); }
         .piso-lista { margin-top: 12px; border-top: 1px solid var(--border, #333); padding-top: 10px; }
         .piso-pub td { font-size: 12.5px; opacity: 0.85; }
+        .stk-ficha { border: 1px solid var(--border, #333); border-radius: 12px; padding: 14px 16px; margin: 10px 0 14px; }
+        .stk-ficha-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .stk-pedir { background: #ff5c5c; color: #0b0b0b; font-weight: 800; padding: 6px 12px; border-radius: 8px; font-variant-numeric: tabular-nums; }
+        .stk-ficha-linea { margin: 8px 0 10px; font-size: 15px; font-variant-numeric: tabular-nums; }
+        .stk-aviso { margin: 6px 0 10px; color: var(--amber-glow, #f5a623); font-size: 13.5px; }
+        .stk-cajas { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+        .stk-caja { border: 1px solid var(--border, #333); border-radius: 10px; padding: 10px 12px; }
+        .stk-caja-aviso { border-color: rgba(245,166,35,0.6); }
+        .stk-caja-tit { font-size: 11.5px; letter-spacing: 0.06em; opacity: 0.75; }
+        .stk-caja-num { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; }
+        .stk-caja-lin { font-size: 13px; opacity: 0.85; }
+        .stock-detalle-plegado > summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
+        @media (max-width: 600px) {
+          .stk-cajas { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          table.stock-vista thead { display: none; }
+          table.stock-vista, table.stock-vista tbody, table.stock-vista tr, table.stock-vista td { display: block; width: 100%; }
+          table.stock-vista tr { border: 1px solid var(--border, #333); border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; }
+          table.stock-vista td { border: none !important; padding: 2px 0 !important; text-align: left !important; }
+          table.stock-vista td:nth-child(2)::before { content: 'FULL '; opacity: .6; }
+          table.stock-vista td:nth-child(3)::before { content: 'R. Peña '; opacity: .6; }
+          table.stock-vista td:nth-child(4)::before { content: 'Flex '; opacity: .6; }
+          table.stock-vista td:nth-child(5)::before { content: 'Disponible '; opacity: .6; }
+          table.stock-vista td:nth-child(6)::before { content: 'Camino '; opacity: .6; }
+          table.stock-vista td:nth-child(7)::before { content: 'Mínimo '; opacity: .6; }
+          table.stock-vista td:nth-child(8)::before { content: 'Alcanza '; opacity: .6; }
+        }
         .etapa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
         .etapa-chip { border: 1px solid var(--border, #444); background: transparent; color: var(--text-primary); border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
         .etapa-chip.activo { background: var(--text-primary); color: var(--bg-primary, #111); }
