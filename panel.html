@@ -2067,8 +2067,8 @@ function margenPublicacion(g, op) {
   const costo = o.costo != null ? o.costo : res.costo;
   const m = o.m || pubPrincipalDe(g, stock);
   if (!m || !(costo > 0)) return null;
-  const ctx = cuContexto(stock, todos);
-  ctx.cfg = o.cfg || cuLeer();
+  const ctx = o.ctx || cuContexto(stock, todos);
+  if (!o.ctx) ctx.cfg = o.cfg || cuLeer();
   let r = null;
   try { r = cuCalcular({ ctx, g, todos, m, prim: res.prim, costo, loteCosto: o.costo != null ? null : res.loteCosto, tasasCuotas: o.tasasCuotas || leerTasasCuotas() }); } catch (e) { r = null; }
   if (!r || !r.cols.length) return null;
@@ -2077,6 +2077,46 @@ function margenPublicacion(g, op) {
     salida: col.salida, salidaPct: col.salidaPct, real: col.real, realPct: col.realPct,
     antes: col.antes, antesPct: col.antesPct, publicidad: col.publicidad,
     nivelReal: cuNivelReal(col.realPct), nivelSalida: cuNivelSalida(col.salidaPct, res.prim) };
+}
+// Precio final necesario para que una publicación llegue a un margen real objetivo (por defecto el piso,
+// 20 %). Se despeja con la misma función del margen (búsqueda binaria): el cargo fijo y el envío
+// cambian con el precio, así que no hay fórmula cerrada. null = no llega ni al cuádruple del precio.
+function precioParaReal(g, m, objetivoPct, op) {
+  const o = { ...(op || {}) };
+  if (!o.ctx) { o.ctx = cuContexto(o.stockProductos || leerLS('jopex_stock_productos', []), o.productosCosto || leerLS('jopex_costos_productos', [])); o.ctx.cfg = o.cfg || cuLeer(); }
+  const obj = objetivoPct == null ? PISO_REAL : objetivoPct;
+  const a = p => { const x = margenPublicacion(g, { ...o, m: { ...m, promoAhora: { precio: p }, promosProgramadas: [] } }); return x ? x.realPct : null; };
+  const base = precioFinalDe(m);
+  let lo = 1, hi = Math.max(1000, (base ? base.precio : 0) * 4);
+  const rh = a(hi);
+  if (rh == null || rh < obj) return null;
+  for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; const r = a(mid); if (r != null && r >= obj) hi = mid; else lo = mid; }
+  return Math.ceil(hi);
+}
+// ROAS real de un conjunto de publicaciones (ingresos ÷ inversión de sus anuncios en la última sincronización de Ads).
+function roasDeItems(ids) {
+  const sync = (leerLS('jopex_ads', {}) || {}).sync;
+  let inv = 0, ing = 0;
+  ((sync && sync.campanas) || []).forEach(c => (c.anuncios || []).forEach(an => { if (ids.has(an.item_id)) { inv += Number(an.metricas && an.metricas.inversion) || 0; ing += Number(an.metricas && an.metricas.ingresos) || 0; } }));
+  return inv > 0 ? ing / inv : null;
+}
+// Bloque de texto para pegarle al agente (Claude) en el chat: todos los números de una publicación bajo el piso.
+function textoAgentePrecio(g, mg, extra) {
+  const m = mg.m, c = mg.col, e = extra || {};
+  const lista = Number(m.precioML) || mg.precio;
+  const promo = mg.promo;
+  const L = [];
+  L.push('Mejorar precio · SKU ' + (g.sku || m.sku || '(sin SKU)'));
+  L.push('Publicación: ' + (m.mlItemId || 'sin publicar') + ' (' + (m.nombre || m.titulo || '') + ')');
+  L.push('Precio de lista: ' + money(lista) + ' · Promo: ' + (promo ? money(Number(promo.precio)) + (promo.hasta ? ' hasta ' + fmtDia(promo.hasta) : '') : 'no') + ' · Precio final: ' + money(mg.precio));
+  L.push('Cargo ML: ' + money(mg.r.cargo) + ' · Envío: ' + money(c.envio) + ' (' + c.titulo + ', ' + c.envioDe + ')' + ' · Costo producto: ' + money(mg.costo));
+  L.push('Otros por unidad: flete ' + money(c.flete) + ' · almacenamiento ' + money(c.alm) + ' · IIBB ' + money(c.perc + c.ret));
+  L.push('Margen de salida: ' + pct(mg.salidaPct) + ' (piso ' + pct(PISO_SALIDA) + ') · Margen real: ' + pct(mg.realPct) + ' (piso ' + pct(PISO_REAL) + ') · ' + money(mg.real) + ' por unidad');
+  L.push('Publicidad por unidad: ' + money(c.publicidad) + ' · ROAS: ' + (e.roas != null ? fmtRoas(e.roas) : 'sin dato') + ' · ROAS mínimo: ' + (mg.antesPct > 0 ? fmtRoas(100 / mg.antesPct) : 'no hay margen'));
+  L.push('Stock disponible: ' + (e.disponible != null ? e.disponible + ' u' : 'sin dato') + ' · Ventas 7 días: ' + (e.ventas7 != null ? e.ventas7 + ' u' : 'sin dato'));
+  L.push(e.necesario != null ? 'Para llegar al ' + pct(PISO_REAL) + ' real hace falta un precio final de ' + money(e.necesario) + '.' : 'Ni al cuádruple del precio llega al ' + pct(PISO_REAL) + ' real: el problema es el costo, no el precio.');
+  L.push('Pregunta: ¿qué hago con este precio?');
+  return L.join('\n');
 }
 // Margen real de un SKU (por su clave o por el grupo): el de su publicación principal.
 function margenSku(skuOGrupo, op) {
@@ -8324,7 +8364,26 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
     negativos.push({ key: g.clave || g.id, etiqueta: g.sku || nombreCorto(g.miembros[0]), nivel: mg.nivelReal.c, mg,
       txt: mg.nivelReal.w + ': real ' + pct(mg.realPct) + ' · salida ' + pct(mg.salidaPct) + ' (piso real ' + pct(PISO_REAL) + ')', g });
   });
-  negativos.sort((a, b) => (a.nivel === b.nivel ? 0 : a.nivel === 'red' ? -1 : 1));
+  negativos.sort((a, b) => (a.nivel === b.nivel ? 0 : a.nivel === 'red' ? -1 : 1) || (a.mg.realPct - b.mg.realPct));
+  // Publicaciones de cada SKU con precio final distinto (se muestran adentro del SKU).
+  negativos.forEach(x => {
+    const vistos = new Set([Math.round(x.mg.precio)]);
+    x.otras = x.g.miembros.filter(m => m.id !== x.mg.m.id && precioFinalDe(m)).map(m => margenPublicacion(x.g, { productosCosto, stockProductos, tasasCuotas: tasasHoy, m }))
+      .filter(o => o && !vistos.has(Math.round(o.precio)) && vistos.add(Math.round(o.precio)));
+  });
+  const bajoPiso = negativos.filter(x => x.nivel === 'red');
+  // Extras para el texto del agente: stock, ventas 7 días y ROAS de la familia.
+  const extraAgente = (g, mg) => {
+    const fs = mg.m.mlItemId ? stockDePublicacion(mg.m.mlItemId, stockProductos, productosCosto) : null;
+    const hasta = cuSumDia(cuHoy(), -1), desde = cuSumDia(cuHoy(), -7);
+    return {
+      disponible: fs ? fs.disponible : null,
+      ventas7: fs ? cuUnidadesVendidas(fs.v, desde, hasta) : null,
+      roas: roasDeItems(new Set(g.miembros.map(m => m.mlItemId).filter(Boolean))),
+      necesario: precioParaReal(g, mg.m, PISO_REAL, { productosCosto, stockProductos, tasasCuotas: tasasHoy })
+    };
+  };
+  const textoAgenteDe = (g, mg) => textoAgentePrecio(g, mg, extraAgente(g, mg));
   agruparPorSku(productosCosto).forEach(g => g.miembros.forEach(m => {
     const etiqueta = g.sku || nombreCorto(m);
     const pv = promoVigente(m);
@@ -8363,6 +8422,8 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
   const meParaDespachar = ((envios && envios.envios_me) || [])
     .filter(e => ['ready_to_ship', 'handling', 'pending'].includes(e.estado) && !(e.estados_orden || []).every(x => x === 'cancelled'))
     .sort((a, b) => String(a.fecha_venta).localeCompare(String(b.fecha_venta)));
+  const [verPiso, setVerPiso] = useState(false);
+  const [verDatosViejos, setVerDatosViejos] = useState(false);
   const [mePropiosHoy, setMePropiosHoy] = useState(() => { try { return JSON.parse(window.localStorage.getItem('jopex_novaflex_propios') || '{}'); } catch (e) { return {}; } });
   const marcarPropioHoy = (e, marcar) => {
     const id = String(e.envio_id);
@@ -8441,8 +8502,17 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
     h('div', { className: 'module-header' }, h('h1', null, 'Hoy'),
       h('p', null, fechaLarga + (tc ? ' · dólar Belo $' + tc.toLocaleString('es-AR') : ' · cargá el dólar Belo en Precios'))),
     h('div', { className: 'hoy-barra' },
-      h('div', { className: 'hoy-chips' }, fuentes.map(f => h('span', { key: f.k, className: 'hoy-chip' + (f.viejo ? ' hoy-chip-viejo' : '') }, f.k + ': ' + fmtFecha(f.iso) + (f.viejo ? ' ⚠' : '')))),
+      h('div', { className: 'hoy-chips' }, fuentes.map(f => h('span', { key: f.k, className: 'hoy-chip' + (f.viejo ? ' hoy-chip-viejo' : '') }, f.k + ': ' + fmtFecha(f.iso) + (f.viejo ? ' ⚠' : ''))),
+        costosViejos.length === 0
+          ? h('span', { className: 'hoy-chip hoy-chip-ok' }, 'Datos al día ✓')
+          : h('button', { type: 'button', className: 'hoy-chip hoy-chip-viejo', onClick: () => setVerDatosViejos(v => !v) }, costosViejos.length + (costosViejos.length === 1 ? ' dato viejo ▸' : ' datos viejos ▸'))),
       h('button', { type: 'button', className: 'add-btn sync-btn', disabled: actualizando, onClick: actualizarTodo }, actualizando ? 'Actualizando…' : 'Actualizar todo')),
+    verDatosViejos && costosViejos.length > 0 && h('section', { className: 'hoy-bloque' },
+      h('div', { className: 'hoy-bloque-head' }, h('h2', null, 'Datos para revisar (margen real)'), h('button', { type: 'button', className: 'link-btn', onClick: () => setVerDatosViejos(false) }, 'Cerrar')),
+      costosViejos.map(x => fila('cv' + x.key,
+        h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + (x.estado === 'revisar' ? 'amber' : 'red') }), x.nombre),
+        h('span', null, CU_ESTADO[x.estado].txt + (x.detalle ? ' · ' + x.detalle : '') + ' · ' + x.skus.slice(0, 3).join(', ') + (x.skus.length > 3 ? ' y ' + (x.skus.length - 3) + ' más' : '')),
+        () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id)))),
     estadoAct.length > 0 && h('div', { className: 'hoy-estado' }, estadoAct.map(e => h('span', { key: e.k, className: e.ok ? 'hoy-ok' : 'hoy-mal' }, e.k + ': ' + e.msg))),
 
     (paraDespachar.length + meParaDespachar.length > 0 || envErr) && bloque('Despachar hoy' + (paraDespachar.length + meParaDespachar.length ? ' · ' + (paraDespachar.length + meParaDespachar.length) : ''), null, null, h('div', null,
@@ -8466,6 +8536,46 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
             h('button', { type: 'button', className: 'link-btn', onClick: ev => { ev.stopPropagation(); marcarPropioHoy(e, !pr); } }, pr ? 'Deshacer' : 'La despaché yo')));
       }))),
 
+    (() => {
+      // ACTUÁ HOY: hasta 5 renglones, por urgencia: pedir stock → precios bajo el piso → ofertas.
+      const lin = [];
+      conModelo.filter(it => it.nivel === 'red').forEach(it => lin.push({ key: 'p' + it.id, nivel: 'red',
+        txt: 'Pedir ' + it.nombre + ': ' + Number(it.r.cantidadAPedir).toLocaleString('es-AR') + ' u' + (it.r.capitalAInvertir > 0 ? ' (≈US$' + Math.round(it.r.capitalAInvertir).toLocaleString('es-AR') + ')' : '') + (it.dias != null ? ' · alcanza ' + it.dias + ' días' : ''),
+        onClick: () => irA('stock', it.id) }));
+      if (bajoPiso.length) lin.push({ key: 'piso', nivel: 'red', abre: true,
+        txt: bajoPiso.length + (bajoPiso.length === 1 ? ' precio bajo el piso: ' : ' precios bajo el piso: ') + bajoPiso.slice(0, 3).map(x => x.etiqueta + ' ' + pct(x.mg.realPct)).join(' · ') + (bajoPiso.length > 3 ? ' · …' : ''),
+        onClick: () => setVerPiso(v => !v) });
+      if (venceLineas.length) lin.push({ key: 'vence', nivel: 'amber',
+        txt: venceLineas.reduce((t, x) => t + x.n, 0) + ' oferta(s) vencen en 48 h: ' + venceLineas.slice(0, 2).map(x => x.etiqueta + ' desde ' + money(x.precio)).join(' · '),
+        onClick: () => irA('costos', venceLineas[0].g.id, venceLineas[0].g.clave || venceLineas[0].g.miembros[0].id) });
+      if (empiezaLineas.length) lin.push({ key: 'empieza', nivel: 'gris',
+        txt: empiezaLineas.reduce((t, x) => t + x.n, 0) + ' oferta(s) empiezan hoy: ' + empiezaLineas.slice(0, 2).map(x => x.etiqueta + ' ' + money(x.precio)).join(' · '),
+        onClick: () => irA('costos', empiezaLineas[0].g.id, empiezaLineas[0].g.clave || empiezaLineas[0].g.miembros[0].id) });
+      const top = lin.slice(0, 5);
+      const filaPub = (x, mg, principal) => h('tr', { key: (principal ? 's' : 'o') + mg.m.id, className: principal ? 'piso-sku' : 'piso-pub' },
+        h('td', null, principal ? h('b', null, x.etiqueta) : h('span', { className: 'muted' }, '↳ otra publicación')),
+        h('td', null, mg.m.mlItemId ? '…' + String(mg.m.mlItemId).slice(-4) : '—'),
+        h('td', { className: 'num' }, money(mg.precio)),
+        h('td', { className: 'num' }, mg.promo && mg.promo.hasta ? fmtDia(mg.promo.hasta) : '—'),
+        h('td', { className: 'num' }, pct(mg.salidaPct)),
+        h('td', { className: 'num' }, h('b', null, pct(mg.realPct))),
+        h('td', { className: 'num muted' }, pct(PISO_REAL)),
+        h('td', null, h('span', { className: 'hoy-punto hoy-punto-' + mg.nivelReal.c }), mg.nivelReal.w),
+        h('td', null, h(CopiarAgenteBtn, { armar: () => textoAgenteDe(x.g, mg) })));
+      return h('section', { className: 'hoy-bloque hoy-actua' },
+        h('div', { className: 'hoy-bloque-head' }, h('h2', null, 'Actuá hoy' + (top.length ? ' · ' + top.length : ''))),
+        fuentes[1].viejo && h('div', { className: 'hoy-aviso' }, 'Los precios y promos son del ' + fmtFecha(fuentes[1].iso) + ': tocá "Actualizar todo" para ver los de hoy.'),
+        top.length === 0 ? vacio('Nada urgente: no hay que pedir stock, ningún precio está bajo el piso real (' + pct(PISO_REAL) + ') y no vencen ofertas.') :
+          top.map(l => fila('act' + l.key, h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + l.nivel }), l.txt), h('span', { className: 'link-btn' }, l.abre ? (verPiso ? 'Cerrar ▴' : 'Ver lista ▾') : '▸'), l.onClick)),
+        verPiso && bajoPiso.length > 0 && h('div', { className: 'piso-lista' },
+          h('div', { className: 'hoy-bloque-head' }, h('h3', { className: 'hoy-sub', style: { margin: 0 } }, 'Precios bajo el piso · ' + bajoPiso.length),
+            h(CopiarAgenteBtn, { etiqueta: 'Copiar todos', armar: () => bajoPiso.map(x => textoAgenteDe(x.g, x.mg)).join('\n\n---\n\n') })),
+          h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
+            h('thead', null, h('tr', null, ['SKU', 'Publicación', 'Final', 'Promo hasta', 'Salida', 'Real', 'Piso real', '', ''].map((c, i) => h('th', { key: i, className: i >= 2 && i <= 6 ? 'num' : '' }, c)))),
+            h('tbody', null, bajoPiso.reduce((acc, x) => acc.concat([filaPub(x, x.mg, true)], (x.otras || []).map(o => filaPub(x, o, false))), [])))),
+          h('div', { className: 'muted hoy-nota' }, '"Copiar para el agente" copia todos los números de esa publicación y el precio que hace falta para llegar al ' + pct(PISO_REAL) + ' real. Pegalo en el chat con Claude.')));
+    })(),
+
     bloque('1. Para pedir', 'Ir a Stock', () => irA('stock', ''), h('div', null,
       conModelo.length === 0 ? vacio('Todavía no hay familias con datos para calcular (faltan ventas o envíos).') : conModelo.map(it => fila(it.id,
         h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + it.nivel }), it.nombre),
@@ -8481,21 +8591,8 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
         () => irA('stock', x.id)))
     )),
 
-    bloque('2. Precios y margen', 'Ir a Precios', () => irA('costos', ''), h('div', null,
-      fuentes[1].viejo && h('div', { className: 'hoy-aviso' }, 'Los precios y promos son del ' + fmtFecha(fuentes[1].iso) + ': pueden haber cambiado. Tocá "Actualizar todo" para ver los de hoy.'),
-      negativos.length === 0 ? vacio(fuentes[1].viejo
-        ? 'Con los datos del ' + fmtFecha(fuentes[1].iso) + ', ningún SKU queda cerca ni debajo del piso (' + pct(PISO_SALIDA) + ' de salida).'
-        : 'Ningún SKU queda cerca ni debajo del piso de ' + pct(PISO_REAL) + ' de margen real con el precio final.') : negativos.map(x => fila('n' + x.key, h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + x.nivel }), x.etiqueta), x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))),
-      costosViejos.length > 0 && h('h3', { className: 'hoy-sub' }, costosViejos.length + (costosViejos.length === 1 ? ' costo desactualizado' : ' costos desactualizados') + ' (margen real)'),
-      costosViejos.map(x => fila('cv' + x.key,
-        h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + (x.estado === 'revisar' ? 'amber' : 'red') }), x.nombre),
-        h('span', null, CU_ESTADO[x.estado].txt + (x.detalle ? ' · ' + x.detalle : '') + ' · ' + x.skus.slice(0, 3).join(', ') + (x.skus.length > 3 ? ' y ' + (x.skus.length - 3) + ' más' : '')),
-        () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))),
-      venceLineas.length > 0 && h('h3', { className: 'hoy-sub' }, 'Ofertas que vencen en 48 h'),
-      venceLineas.slice(0, 8).map(x => fila('v' + x.key, x.etiqueta, x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))),
-      empiezaLineas.length > 0 && h('h3', { className: 'hoy-sub' }, 'Ofertas que empiezan hoy'),
-      empiezaLineas.slice(0, 8).map(x => fila('a' + x.key, x.etiqueta, x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id)))
-    )),
+    negativos.some(x => x.nivel === 'amber') && bloque('2. Cerca del piso (margen real)', 'Ir a Precios', () => irA('costos', ''), h('div', null,
+      negativos.filter(x => x.nivel === 'amber').map(x => fila('n' + x.key, h('span', null, h('span', { className: 'hoy-punto hoy-punto-amber' }), x.etiqueta), x.txt, () => irA('costos', x.g.id, x.g.clave || x.g.miembros[0].id))))),
 
     bloque('3. Ventas', 'Ir a Stock', () => irA('stock', ''), h('div', null,
       ventas.length === 0 ? vacio('Sin ventas registradas en los últimos 14 días (sincronizá Stock).') : [
@@ -8513,8 +8610,8 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
           () => irA('ads', String(c.id)));
       }))),
 
-    bloque('5. Preguntas y reclamos', null, null, h('div', { className: 'sub-empty' },
-      'Todavía no disponible: la API de Mercado Libre no autoriza a esta app a leerlos. Se activa cuando habilites el permiso de comunicaciones posventa en tu aplicación de Mercado Libre.')));
+    // 'Preguntas y reclamos' se saca hasta que exista el permiso de ML (especificación 21/12).
+    null);
 }
 
 // ---------- Dashboard: ganancia del día, negocio general y ventas ----------
@@ -9261,6 +9358,14 @@ function EnvCopiarBtn({ texto, etiqueta }) {
     type: 'button', className: 'env-copiar' + (ok ? ' env-copiar-ok' : ''), title: texto,
     onClick: ev => { ev.stopPropagation(); Promise.resolve(envCopiar(texto)).catch(() => {}).then(() => { setOk(true); setTimeout(() => setOk(false), 1500); }); }
   }, ok ? '✓ Copiado' : (etiqueta || 'Copiar'));
+}
+
+function CopiarAgenteBtn({ armar, etiqueta }) {
+  const [ok, setOk] = React.useState(false);
+  return React.createElement('button', {
+    type: 'button', className: 'env-copiar' + (ok ? ' env-copiar-ok' : ''),
+    onClick: ev => { ev.stopPropagation(); let t = ''; try { t = armar(); } catch (e) { t = 'Error armando el texto: ' + e.message; } Promise.resolve(envCopiar(t)).catch(() => {}).then(() => { setOk(true); setTimeout(() => setOk(false), 1500); }); }
+  }, ok ? '✓ Copiado' : (etiqueta || 'Copiar para el agente'));
 }
 
 function CostosEnvioPanel(props) {
@@ -11089,6 +11194,11 @@ function JopexPanel() {
         .stock-col-disp { border-left: 2px solid var(--border, #444); }
         .btn-etiquetas { display: block; text-align: center; margin: 4px 0 14px; padding: 14px 18px; border-radius: 10px; background: var(--lime, #3ddc3c); color: #0b0b0b !important; font-weight: 800; font-size: 17px; text-decoration: none !important; letter-spacing: 0.01em; }
         .btn-etiquetas:hover { filter: brightness(1.08); }
+        .hoy-chip-ok { color: var(--lime, #3ddc3c); border-color: rgba(61,220,60,0.35); }
+        button.hoy-chip { cursor: pointer; background: transparent; font: inherit; }
+        .hoy-actua { border-color: rgba(255,77,94,0.35); }
+        .piso-lista { margin-top: 12px; border-top: 1px solid var(--border, #333); padding-top: 10px; }
+        .piso-pub td { font-size: 12.5px; opacity: 0.85; }
         .etapa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; }
         .etapa-chip { border: 1px solid var(--border, #444); background: transparent; color: var(--text-primary); border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
         .etapa-chip.activo { background: var(--text-primary); color: var(--bg-primary, #111); }
@@ -11220,7 +11330,7 @@ function JopexPanel() {
         .hoy-fila-der b { color: var(--text-primary, #fff); }
         .hoy-pedir { color: #f5c542; font-weight: 600; }
         .hoy-punto { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 8px; background: #666; }
-        .hoy-punto-red { background: #ff5c5c; } .hoy-punto-amber { background: #f5c542; } .hoy-punto-green { background: #3ddc3c; }
+        .hoy-punto-red { background: #ff5c5c; } .hoy-punto-amber { background: #f5c542; } .hoy-punto-green { background: #3ddc3c; } .hoy-punto-gris { background: #8a8f98; }
         .hoy-nota { font-size: 12px; margin-top: 8px; }
         .hoy-aviso { background: rgba(245, 197, 66, 0.1); border: 1px solid rgba(245, 197, 66, 0.4); color: #f5c542; border-radius: 10px; padding: 8px 12px; font-size: 13px; margin-bottom: 8px; }
         .comp-obj { margin: 10px 0 14px; padding: 12px 14px; border: 1px solid var(--border-soft, #2a2f36); border-radius: 10px; background: var(--panel, #14171b); }
