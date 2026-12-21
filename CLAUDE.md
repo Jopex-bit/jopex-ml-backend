@@ -131,6 +131,12 @@ Flete +30%:
 - **Formato**: `money` (sin centavos), `pct` (1 decimal), `fmtRoas` (1 decimal con coma),
   `fmtDia` (dd/mm). No formatear a mano.
 - Pisos: salida 25 %, real 20 % (manda el real). No usar 35 %.
+- Envíos (21/12): las ventas por Mercado Envíos salen del depósito de Novaflex desde que la familia
+  tiene Flex → en la cascada suman empaquetado Novaflex + flete a Flex. Flex usa UN criterio:
+  tarifa promedio Novaflex por mezcla real de zonas + empaquetado − bonificación ML (monto fijo, nunca
+  %). Fletes con factura compartida se reparten POR UNIDADES (facturaTotal × unidades ÷ facturaUnidades).
+- Hoy · Despachar hoy: sin links por venta; un solo botón "Imprimir etiquetas en Mercado Libre"
+  (vendedores.mercadolibre.com.ar/ventas/omni/listado). "La despaché yo" carga solo el ajuste de stock.
 
 ## Infraestructura y acceso
 
