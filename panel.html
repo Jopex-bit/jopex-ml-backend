@@ -8354,6 +8354,19 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
     .filter(e => ['ready_to_ship', 'handling', 'pending'].includes(e.estado) && !(e.estados_orden || []).every(x => x === 'cancelled'))
     .sort((a, b) => String(a.fecha_venta).localeCompare(String(b.fecha_venta)));
   const nroVentaEnv = e => String(e.pack || (e.ordenes && e.ordenes[0]) || '');
+  // Ventas por Mercado Envíos pendientes de despachar (salen del depósito Flex; Full no entra).
+  const meParaDespachar = ((envios && envios.envios_me) || [])
+    .filter(e => ['ready_to_ship', 'handling', 'pending'].includes(e.estado) && !(e.estados_orden || []).every(x => x === 'cancelled'))
+    .sort((a, b) => String(a.fecha_venta).localeCompare(String(b.fecha_venta)));
+  const [mePropiosHoy, setMePropiosHoy] = useState(() => { try { return JSON.parse(window.localStorage.getItem('jopex_novaflex_propios') || '{}'); } catch (e) { return {}; } });
+  const marcarPropioHoy = (e, marcar) => {
+    const id = String(e.envio_id);
+    const n = { ...mePropiosHoy };
+    if (marcar) n[id] = { fecha: new Date().toISOString().slice(0, 10), nota: '' }; else delete n[id];
+    setMePropiosHoy(n);
+    try { window.localStorage.setItem('jopex_novaflex_propios', JSON.stringify(n)); } catch (er) {}
+    if (setStockProductos) setStockProductos(sp => ajusteVentaPropia(sp, productosCosto, e, marcar));
+  };
   const venceLineas = porSku(porVencer, 'hasta');
   const empiezaLineas = porSku(arrancanHoy, 'desde');
 
@@ -8427,14 +8440,24 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
       h('button', { type: 'button', className: 'add-btn sync-btn', disabled: actualizando, onClick: actualizarTodo }, actualizando ? 'Actualizando…' : 'Actualizar todo')),
     estadoAct.length > 0 && h('div', { className: 'hoy-estado' }, estadoAct.map(e => h('span', { key: e.k, className: e.ok ? 'hoy-ok' : 'hoy-mal' }, e.k + ': ' + e.msg))),
 
-    (paraDespachar.length > 0 || envErr) && bloque('Para despachar (Flex)' + (paraDespachar.length ? ' · ' + paraDespachar.length : ''), 'Ir a Envíos Flex', () => irA('envios', ''), h('div', null,
-      envErr && h('div', { className: 'hoy-aviso' }, 'No se pudieron traer los envíos Flex: ' + envErr),
+    (paraDespachar.length + meParaDespachar.length > 0 || envErr) && bloque('Despachar hoy' + (paraDespachar.length + meParaDespachar.length ? ' · ' + (paraDespachar.length + meParaDespachar.length) : ''), 'Imprimir etiquetas en Mercado Libre ↗', () => { try { window.open(URL_VENTAS_ML, '_blank', 'noopener'); } catch (e) {} }, h('div', null,
+      envErr && h('div', { className: 'hoy-aviso' }, 'No se pudieron traer los envíos: ' + envErr),
+      paraDespachar.length > 0 && meParaDespachar.length > 0 && h('h3', { className: 'hoy-sub' }, 'FLEX · Novaflex'),
       paraDespachar.map(e => {
         const texto = envTextoMensajero(e.productos, factoresEnv);
         return fila('d' + e.envio_id,
           h('span', null, h('a', { href: 'https://www.mercadolibre.com.ar/ventas/' + nroVentaEnv(e) + '/detalle', target: '_blank', rel: 'noopener noreferrer', onClick: ev => ev.stopPropagation() }, 'Venta …' + nroVentaEnv(e).slice(-6)),
             h('span', { className: 'muted' }, ' · ' + envDM(e.dia_venta) + (e.localidad ? ' · ' + e.localidad : '') + ' · ' + (ENV_ESTADOS[e.estado] || e.estado))),
           h('span', { className: 'hoy-despachar' }, h('span', { className: 'env-texto-mensajero' }, texto), ' ', h(EnvCopiarBtn, { texto, etiqueta: 'Copiar texto' })));
+      }),
+      meParaDespachar.length > 0 && h('h3', { className: 'hoy-sub' }, 'MERCADO ENVÍOS · sale del depósito Flex (Novaflex)'),
+      meParaDespachar.map(e => {
+        const id = String(e.envio_id), pr = mePropiosHoy[id];
+        return fila('me' + id,
+          h('span', null, h('a', { href: 'https://www.mercadolibre.com.ar/ventas/' + nroVentaEnv(e) + '/detalle', target: '_blank', rel: 'noopener noreferrer', onClick: ev => ev.stopPropagation() }, 'Venta …' + nroVentaEnv(e).slice(-6)),
+            h('span', { className: 'muted' }, ' · ' + envDM(e.dia_venta) + ' · ' + (e.logistica === 'cross_docking' ? 'Colecta' : e.logistica === 'drop_off' ? 'Punto de despacho' : 'Mercado Envíos') + ' · ' + (e.productos || []).map(x => (x.cant || 1) + ' u ' + (x.sku || x.titulo || '')).join(', '))),
+          h('span', { className: 'hoy-despachar' }, pr ? h('b', null, 'La despachaste vos ') : h('span', { className: 'muted' }, 'Novaflex '),
+            h('button', { type: 'button', className: 'link-btn', onClick: ev => { ev.stopPropagation(); marcarPropioHoy(e, !pr); } }, pr ? 'Deshacer' : 'La despaché yo')));
       }))),
 
     bloque('1. Para pedir', 'Ir a Stock', () => irA('stock', ''), h('div', null,
@@ -9178,6 +9201,34 @@ function envFactoresSku() {
   } catch (e) {}
   return m;
 }
+// Venta por Mercado Envíos que despachaste VOS (no Novaflex): además de sacarla de lo que cobra Novaflex,
+// se carga sola en Stock un ajuste "Venta despachada desde mi depósito" en la familia del SKU, así esas
+// unidades salen de Rodríguez Peña y no de Flex. marcar=false lo borra (botón "Deshacer").
+const URL_VENTAS_ML = 'https://vendedores.mercadolibre.com.ar/ventas/omni/listado#from=seller-menu';
+function ajusteVentaPropia(stockProductos, productosCosto, envio, marcar) {
+  const gs = agruparStock(stockProductos || [], productosCosto || []);
+  const filas = filasStock(stockProductos || [], productosCosto || []);
+  let out = stockProductos || [];
+  const venta = String(envio.pack || (envio.ordenes && envio.ordenes[0]) || envio.envio_id);
+  (envio.productos || []).forEach(x => {
+    const sku = String(x.sku || '').trim();
+    if (!sku) return;
+    const g = gs.find(y => (y.sku || '').toUpperCase() === sku.toUpperCase());
+    if (!g) return;
+    const fila = filas.find(f => g.miembros.some(m => m.mlItemId && f.ids.has(m.mlItemId)));
+    const destino = fila ? fila.v.id : g.virtual.id;
+    const idMov = 'mfme' + envio.envio_id + ':' + sku;
+    const unidades = Math.max(1, Number(x.cant) || 1) * (fila && fila.fam ? (g.factor || 1) : 1);
+    out = out.map(p => p.id !== destino ? p : {
+      ...p,
+      movimientosFlex: (p.movimientosFlex || []).filter(m => m.id !== idMov).concat(marcar ? [{
+        id: idMov, fecha: envio.dia_venta || new Date().toISOString().slice(0, 10), tipo: 'ajuste', unidades: String(unidades),
+        nota: 'Venta …' + venta.slice(-6) + ' por Mercado Envíos despachada por mí (automático)', estado: 'llego', courier: '', tracking: ''
+      }] : [])
+    });
+  });
+  return out;
+}
 function envTextoMensajero(productos, factores) {
   const l = (productos || []).map(p => {
     const sku = String(p.sku || '').trim();
@@ -9663,7 +9714,7 @@ function CostosEnvioPanel(props) {
         preSinZona > 0 && h('div', { className: 'competencia-error' }, preSinZona + ' envío(s) sin zona: asignala antes de mandarla.'),
         h('pre', { className: 'env-pre-liq', style: { whiteSpace: 'pre-wrap', fontSize: 12, margin: 0, padding: 10, border: '1px solid var(--border, #333)', borderRadius: 8 } }, preTexto)),
       h('details', { className: 'env-plegable env-propios' }, h('summary', null, 'Ventas por Mercado Envíos que despachaste vos' + (mePropios.length ? ' (' + mePropios.length + ')' : '')),
-        h('p', { className: 'lineas-hint' }, 'Si una venta por Mercado Envíos la despachaste vos y no Novaflex, marcala acá: sale de la previsión, de la pre-liquidación y de los cobros, para que no te la cobren. En Stock, cargá en el SKU un ajuste "Venta despachada desde mi depósito" por las unidades, así salen de Rodríguez Peña y no de Flex.'),
+        h('p', { className: 'lineas-hint' }, 'Si una venta por Mercado Envíos la despachaste vos y no Novaflex, marcala acá: sale de la previsión, de la pre-liquidación y de los cobros, para que no te la cobren, y en Stock se carga sola un ajuste "Venta despachada desde mi depósito" (salen de Rodríguez Peña y no de Flex). "Deshacer" borra las dos cosas.'),
         h('div', { className: 'table-scroll' }, h('table', { className: 'env-tabla' },
           h('thead', null, h('tr', null, ['Venta', 'Fecha', 'Productos', 'Estado', 'Nota', ''].map((c, i) => h('th', { key: i }, c)))),
           h('tbody', null, ((data && data.envios_me) || []).filter(e => e.estado !== 'cancelled' && (esPropio(e) || !cobroE[String(e.envio_id)])).sort((a, b) => String(b.dia_venta || '').localeCompare(String(a.dia_venta || ''))).slice(0, 30).map(e => {
@@ -9675,8 +9726,8 @@ function CostosEnvioPanel(props) {
               h('td', null, pr ? h('b', null, 'La despachaste vos') : 'Novaflex'),
               h('td', null, pr ? h('input', { type: 'text', value: pr.nota || '', placeholder: 'motivo', onChange: ev => setPropios(m => ({ ...m, [id]: { ...m[id], nota: ev.target.value } })) }) : ''),
               h('td', null, pr
-                ? h('button', { type: 'button', className: 'link-btn', onClick: () => setPropios(m => { const n = { ...m }; delete n[id]; return n; }) }, 'Deshacer')
-                : h('button', { type: 'button', className: 'link-btn', onClick: () => setPropios(m => ({ ...m, [id]: { fecha: envHoy(), nota: '' } })) }, 'La despaché yo')));
+                ? h('button', { type: 'button', className: 'link-btn', onClick: () => { setPropios(m => { const n = { ...m }; delete n[id]; return n; }); if (props && props.setStockProductos) props.setStockProductos(sp => ajusteVentaPropia(sp, props.productosCosto, e, false)); } }, 'Deshacer')
+                : h('button', { type: 'button', className: 'link-btn', onClick: () => { setPropios(m => ({ ...m, [id]: { fecha: envHoy(), nota: '' } })); if (props && props.setStockProductos) props.setStockProductos(sp => ajusteVentaPropia(sp, props.productosCosto, e, true)); } }, 'La despaché yo')));
           }))))),
       aviso && h('div', { className: 'data-note', style: { borderColor: 'var(--amber-glow)' } }, aviso),
       !form && h('button', { type: 'button', className: 'add-btn', onClick: () => { setForm(formVacio()); setAviso(''); } }, '+ Cargar un cobro de Novaflex'),
@@ -9873,7 +9924,7 @@ function ModulePanel({
     adsCfg: adsCfg, setAdsCfg: setAdsCfg, irA: irA
   });
   if (moduleId === 'calculadora') return /*#__PURE__*/React.createElement(CalculadoraRapidaPanel, null);
-  if (moduleId === 'envios') return /*#__PURE__*/React.createElement(CostosEnvioPanel, null);
+  if (moduleId === 'envios') return /*#__PURE__*/React.createElement(CostosEnvioPanel, { stockProductos: stockProductos, setStockProductos: setStockProductos, productosCosto: productosCosto });
   if (moduleId === 'prevision_flex') return /*#__PURE__*/React.createElement(CostosEnvioPanel, { modo: 'prevision' });
   return /*#__PURE__*/React.createElement(GenericModulePanel, {
     moduleId: moduleId
