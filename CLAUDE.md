@@ -115,6 +115,23 @@ Flete +30%:
 - Incidencia del flete sobre el costo total: alerta visual (rojo) si supera
   30% — señal de que conviene renegociar el envío o consolidar pedidos.
 
+## Fuente única de números (especificación 21/12/2026)
+
+- **Margen**: `margenPublicacion(g, op)` / `margenSku(sku)` → precio final, margen de salida y
+  margen real de la publicación principal (la que más vendió en 30 días). Hoy, Precios, la ficha,
+  Comprar y Ads la llaman; no recalcular márgenes en las vistas. Debajo usa `cuCalcular` (la
+  cascada). `resolverSku()` resuelve el costo vigente (componentes → lote en uso → costo cargado).
+- **Ads**: el "margen" que reparte con publicidad es el real ANTES de publicidad (`antesPct`);
+  el real después de publicidad se muestra aparte. El ROAS piso = 100 ÷ antesPct (usar el real
+  neto de publicidad la restaría dos veces).
+- **Stock**: `filasStock()` / `stockDePublicacion()` / `estadoStockDe()`. Disponible = FULL +
+  Rodríguez Peña + Flex (sin en camino); En camino aparte; Mínimo/Pedir/Alcanza sobre
+  Disponible + En camino. Rojo "Pedir N u" solo si está bajo el mínimo Y alcanza menos que el
+  plazo de reposición.
+- **Formato**: `money` (sin centavos), `pct` (1 decimal), `fmtRoas` (1 decimal con coma),
+  `fmtDia` (dd/mm). No formatear a mano.
+- Pisos: salida 25 %, real 20 % (manda el real). No usar 35 %.
+
 ## Infraestructura y acceso
 
 - Repo: `Jopex-bit/jopex-ml-backend` (GitHub). Deploy: Render, servicio
