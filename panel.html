@@ -510,10 +510,6 @@ const MODULES = [{
   label: 'Comprar',
   icon: Search
 }, {
-  id: 'ads',
-  label: 'Ads',
-  icon: Megaphone
-}, {
   id: 'evolucion',
   label: 'Evolución',
   icon: TrendingUp
@@ -522,8 +518,7 @@ const MODULES = [{
 //   Inicio:        Hoy + las secciones del ex Dashboard (Ganancia del día, Negocio General, Ventas)
 //   Investigación: + Calculadora rápida (misma cascada de landed cost)
 //   Costos:        + Precios Tienda Nube (sale del costo de Costos)
-//   Ads:           + Resultados por período (ex Dashboard > Publicidad)
-const GRUPO_DE_PANTALLA = { hoy: 'inicio', dashboard: 'inicio', envios: 'flex', prevision_flex: 'flex', calculadora: 'investigacion', tiendanube: 'costos', ads_resultados: 'ads' };
+const GRUPO_DE_PANTALLA = { hoy: 'inicio', dashboard: 'inicio', envios: 'flex', prevision_flex: 'flex', calculadora: 'investigacion', tiendanube: 'costos' };
 const grupoDe = pantalla => GRUPO_DE_PANTALLA[pantalla] || pantalla;
 // Al tocar el título de un grupo, la pantalla que se abre.
 const PANTALLA_INICIAL_DE = { inicio: 'hoy', flex: 'prevision_flex' };
@@ -540,7 +535,6 @@ const TABLES = {
 const MODULE_DESC = {
   dashboard: 'Ganancia del día, negocio general y ventas con tus datos reales de Mercado Libre. El costo de cada venta sale de Precios.',
   costos: 'Precio final, costo del lote y margen real de cada publicación: la misma cuenta que Hoy, la ficha y Ads.',
-  ads: 'Objetivo, margen real y ROAS/ACOS aceptable por publicación. El margen sale de Precios; el objetivo y el ROAS los definís vos.',
   evolucion: 'Flujo de caja neto mensual de toda la tienda, replicando la hoja FLUJO: Subtotal, Utilidad Bruta y Resultado Neto calculados mes a mes.',
   investigacion: 'Cotizaciones de proveedores por producto candidato: landed cost estimado antes de comprar, comparando varias ofertas a la vez.',
   stock: 'Modelo Min-Max con cobertura: D, L, SS, Mínimo y Máximo calculados de tu historial real de ventas y envíos. Alerta cuando el Total Disponible cae debajo del Mínimo.',
@@ -7020,796 +7014,6 @@ function GenericModulePanel({
     className: "sub-empty"
   }, "Se define al cargar el primer registro."))));
 }
-// ---------------------------------------------------------------------------
-// ADS — Fase 1 (Preparación), hito 2:
-//   "Definición de objetivos, margen objetivo y ACOS/ROAS aceptable"
-//
-// El panel NO decide nada. Vos marcás el objetivo de cada publicación y el panel
-// te muestra la consecuencia en plata, leyendo el margen real desde Costos.
-//
-// La cadena es siempre la misma:
-//   margen real (con promo si hay)  ->  qué parte de ese margen le das a Ads
-//   ->  ese resultado ES el ACOS objetivo (% del precio)  ->  ROAS = 100 / ACOS
-//
-// El margen real es el TECHO absoluto: entregarlo entero es ROAS de equilibrio,
-// donde no ganás nada. Por eso nunca se trabaja ahí.
-// ---------------------------------------------------------------------------
-const ROLES_ADS = [{
-  id: 'visibilidad',
-  label: 'Visibilidad',
-  hint: 'Recién publicado o sin historial. Comprás datos y posición, no ganancia.'
-}, {
-  id: 'crecimiento',
-  label: 'Crecimiento',
-  hint: 'Demanda comprobada y stock que acompaña. Empujás volumen resignando parte del margen.'
-}, {
-  id: 'rentabilidad',
-  label: 'Rentabilidad',
-  hint: 'Ya se vende. Ads sostiene, no empuja. Te quedás con casi toda la ganancia.'
-}, {
-  id: 'sin_ads',
-  label: 'Sin publicidad',
-  hint: 'El margen no da para pagar Ads. Primero se arregla el precio o el costo.'
-}];
-const POLITICA_DEFECTO = { visibilidad: 60, crecimiento: 45, rentabilidad: 15 };
-const ESCALERA_REF = [100, 75, 60, 50, 40, 30, 20, 15, 10];
-
-// Saca de Costos lo único que Ads necesita: precio y margen VIGENTES, o sea con
-// la promo aplicada si está activa. Si hay promo, el margen real baja y el piso
-// del ROAS sube: exigirle el ROAS del margen limpio sería creerse rentable sin serlo.
-function datosAdsDe(p) {
-  // Margen REAL de la publicación (fuente única, igual que la cascada de Precios): con la promo
-  // vigente si la hay, y descontados flete, almacenamiento, IIBB y publicidad.
-  const todos = leerLS('jopex_costos_productos', []);
-  const k = skuClave(p);
-  const g = (k && agruparPorSku(todos).find(x => x.clave === k)) || { sku: p.sku || '', miembros: [p] };
-  const m = g.miembros.find(x => x.id === p.id) || p;
-  const con = margenPublicacion(g, { productosCosto: todos, m });
-  if (!con) return null;
-  const sin = con.conPromo ? margenPublicacion(g, { productosCosto: todos, m: { ...m, promoAhora: null, promosProgramadas: [] } }) : con;
-  // "margen" = lo que hay para repartir con Ads: margen real ANTES de publicidad (flete, almacenamiento
-  // e IIBB ya descontados). Entregarlo entero es el ROAS piso. "margenReal" = después de la publicidad actual.
-  const margen = con.antesPct;
-  return {
-    precio: con.precio, margen, margenReal: con.realPct, ganancia: con.antes, hayPromo: con.conPromo,
-    promoPct: con.conPromo && sin && sin.precio > 0 ? (1 - con.precio / sin.precio) * 100 : 0,
-    precioSinPromo: sin ? sin.precio : con.precio,
-    margenSinPromo: sin ? sin.antesPct : margen,
-    // Piso de ROAS: con el margen real ANTES de publicidad (lo que hay para pagarle a Ads sin perder).
-    // Usar el real ya neto de publicidad la restaría dos veces y subiría el piso de más.
-    piso: margen > 0 ? 100 / margen : null
-  };
-}
-
-// Una fila de la escalera: qué significa entregarle a Ads el `frac`% de tu margen.
-function filaEscalera(d, frac) {
-  const acos = d.margen * frac / 100;      // el ACOS objetivo ES el % del precio
-  const paga = d.precio * acos / 100;
-  return {
-    frac,
-    acos,
-    roas: acos > 0 ? 100 / acos : null,
-    paga,
-    queda: d.ganancia - paga
-  };
-}
-
-function FichaAds({ p, pub, guardar, politica, stock }) {
-  const d = datosAdsDe(p);
-  const rol = pub.rol || '';
-  const roasTexto = pub.roasObjetivo == null ? '' : String(pub.roasObjetivo);
-  const roasNum = Number(String(roasTexto).replace(',', '.'));
-  const hayRoas = roasTexto !== '' && !isNaN(roasNum) && roasNum > 0;
-
-  const cabecera = /*#__PURE__*/React.createElement("div", { className: "costo-card-header" },
-    /*#__PURE__*/React.createElement(Miniatura, { p: p, size: 40 }),
-    /*#__PURE__*/React.createElement("h3", { className: "costo-card-title" }, nombreCorto(p)));
-
-  if (!d) {
-    return /*#__PURE__*/React.createElement("div", { className: "costo-card" }, cabecera,
-      /*#__PURE__*/React.createElement("div", { className: "aviso-salto" },
-        "Faltan datos en Precios para esta publicación (valor de adquisición, envío, cargo, financiación y margen). ",
-        "Sin margen real no se puede definir ningún ROAS: completala en Precios y volvé."));
-  }
-
-  const margenNegativo = !(d.margen > 0);
-
-  // --- Selector de objetivo (lo marcás vos, no lo sugiere el panel) ---
-  const bloqueRol = /*#__PURE__*/React.createElement("div", { className: "rol-bloque" },
-    /*#__PURE__*/React.createElement("h4", null, "Objetivo de esta publicación"),
-    /*#__PURE__*/React.createElement("div", { className: "rol-opciones" },
-      ROLES_ADS.map(r => /*#__PURE__*/React.createElement("button", {
-        key: r.id,
-        type: "button",
-        className: "rol-btn" + (rol === r.id ? " activa" : "") + (r.id === 'sin_ads' ? " rol-btn-off" : ""),
-        onClick: () => guardar({ rol: rol === r.id ? '' : r.id })
-      },
-        /*#__PURE__*/React.createElement("span", { className: "rol-check" }, rol === r.id ? "✓" : ""),
-        /*#__PURE__*/React.createElement("span", { className: "rol-nombre" }, r.label)))),
-    rol ? /*#__PURE__*/React.createElement("p", { className: "rol-hint" },
-      (ROLES_ADS.find(r => r.id === rol) || {}).hint) : null);
-
-  // --- De dónde sale el número ---
-  const bloqueMargen = /*#__PURE__*/React.createElement("div", { className: "derivacion" },
-    /*#__PURE__*/React.createElement("h4", null, "Tu margen manda"),
-    /*#__PURE__*/React.createElement("div", { className: "deriv-paso" },
-      /*#__PURE__*/React.createElement("span", { className: "deriv-titulo" }, "Precio y margen vigentes"),
-      d.hayPromo
-        ? /*#__PURE__*/React.createElement("div", { className: "deriv-resultado" },
-            `Con la promo del ${pct(d.promoPct)} activa: precio ${money(d.precio)} (sin promo ${money(d.precioSinPromo)}), ` +
-            `margen real antes de publicidad ${pct(d.margen)} (sin promo ${pct(d.margenSinPromo)}). Margen real con la publicidad actual: ${pct(d.margenReal)}.`)
-        : /*#__PURE__*/React.createElement("div", { className: "deriv-resultado" },
-            `Sin promo activa: precio ${money(d.precio)}, margen real antes de publicidad ${pct(d.margen)}. Con la publicidad actual: ${pct(d.margenReal)}.`),
-      /*#__PURE__*/React.createElement("div", { className: "deriv-resultado" },
-        `Ganancia por venta antes de publicidad: ${money(d.ganancia)}.`)),
-    margenNegativo
-      ? /*#__PURE__*/React.createElement("div", { className: "control-desc" },
-          "El margen real es cero o negativo. Esta publicación no puede pagar publicidad de ninguna forma: no hay ROAS que la salve. Corregí precio o costo antes de ponerle plata encima.")
-      : /*#__PURE__*/React.createElement("div", { className: "deriv-paso" },
-          /*#__PURE__*/React.createElement("span", { className: "deriv-titulo" }, "Piso absoluto"),
-          /*#__PURE__*/React.createElement("div", { className: "deriv-resultado" },
-            `Entregar el margen entero (${pct(d.margen)} del precio) es ROAS ${fmtRoas(d.piso)}: ahí no ganás nada. ` +
-            `Cualquier ROAS por debajo de ${fmtRoas(d.piso)} te hace perder plata aunque vendas.`)));
-
-  // --- Escalera de referencia ---
-  const fracciones = [];
-  ESCALERA_REF.concat([politica.visibilidad, politica.crecimiento, politica.rentabilidad])
-    .forEach(f => { const n = Number(f); if (n > 0 && n <= 100 && fracciones.indexOf(n) === -1) fracciones.push(n); });
-  fracciones.sort((a, b) => b - a);
-  const marcaDe = (f) => {
-    const ms = [];
-    if (Number(politica.visibilidad) === f) ms.push('Visibilidad');
-    if (Number(politica.crecimiento) === f) ms.push('Crecimiento');
-    if (Number(politica.rentabilidad) === f) ms.push('Rentabilidad');
-    return ms.join(' · ');
-  };
-  const fracDelRol = rol && rol !== 'sin_ads' ? Number(politica[rol]) : null;
-
-  const tabla = margenNegativo ? null : /*#__PURE__*/React.createElement("div", { className: "derivacion" },
-    /*#__PURE__*/React.createElement("h4", null, "Qué ROAS implica cada nivel"),
-    /*#__PURE__*/React.createElement("p", { className: "tramo-nota" },
-      "El ACOS objetivo es, literalmente, qué porcentaje de tu precio le entregás a Ads. ",
-      "El ROAS es su inverso. Son la misma decisión con dos nombres."),
-    /*#__PURE__*/React.createElement("div", { className: "table-scroll" },
-      /*#__PURE__*/React.createElement("table", { className: "escalera-tabla" },
-        /*#__PURE__*/React.createElement("thead", null,
-          /*#__PURE__*/React.createElement("tr", null,
-            /*#__PURE__*/React.createElement("th", null, "Del margen a Ads"),
-            /*#__PURE__*/React.createElement("th", null, "ACOS objetivo"),
-            /*#__PURE__*/React.createElement("th", null, "ROAS objetivo"),
-            /*#__PURE__*/React.createElement("th", null, "Paga hasta / venta"),
-            /*#__PURE__*/React.createElement("th", null, "Te queda / venta"),
-            /*#__PURE__*/React.createElement("th", null, ""))),
-        /*#__PURE__*/React.createElement("tbody", null,
-          fracciones.map(f => {
-            const fila = filaEscalera(d, f);
-            const esDelRol = fracDelRol === f;
-            const esPiso = f === 100;
-            return /*#__PURE__*/React.createElement("tr", {
-              key: f,
-              className: (esDelRol ? 'fila-mejor ' : '') + (esPiso ? 'fila-piso' : '')
-            },
-              /*#__PURE__*/React.createElement("td", null, pct(f)),
-              /*#__PURE__*/React.createElement("td", null, pct(fila.acos)),
-              /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("b", null, fmtRoas(fila.roas))),
-              /*#__PURE__*/React.createElement("td", null, money(fila.paga)),
-              /*#__PURE__*/React.createElement("td", {
-                className: fila.queda <= 0 ? 'queda-cero' : ''
-              }, money(fila.queda)),
-              /*#__PURE__*/React.createElement("td", { className: "escalera-marca" },
-                esPiso ? 'equilibrio' : marcaDe(f)));
-          })))));
-
-  // --- ROAS objetivo, cargado a mano ---
-  let veredicto = null;
-  if (hayRoas && !margenNegativo) {
-    const acos = 100 / roasNum;
-    const delMargen = acos / d.margen * 100;
-    const paga = d.precio * acos / 100;
-    const queda = d.ganancia - paga;
-    const detalle = `ACOS objetivo ${pct(acos)} · le entregás el ${pct(delMargen)} de tu margen · ` +
-      `paga hasta ${money(paga)} por venta · te quedan ${money(queda)}.`;
-    if (roasNum < d.piso) {
-      veredicto = /*#__PURE__*/React.createElement("div", { className: "control-desc aviso-rojo-txt" },
-        `ROAS ${fmtRoas(roasNum)} está por debajo de tu piso de ${fmtRoas(d.piso)}. ` +
-        `Con ese objetivo perdés ${money(Math.abs(queda))} por cada venta que traiga la campaña. ` + detalle);
-    } else if (fracDelRol && delMargen > fracDelRol + 0.5) {
-      veredicto = /*#__PURE__*/React.createElement("div", { className: "control-desc" },
-        `Es más agresivo que tu política de ${(ROLES_ADS.find(r => r.id === rol) || {}).label} ` +
-        `(${pct(fracDelRol)} del margen). ` + detalle);
-    } else {
-      veredicto = /*#__PURE__*/React.createElement("div", { className: "control-ok" }, detalle);
-    }
-  }
-
-  const bloqueRoas = (margenNegativo || rol === 'sin_ads') ? null : /*#__PURE__*/React.createElement("div", { className: "derivacion" },
-    /*#__PURE__*/React.createElement("h4", null, "ROAS objetivo de esta publicación"),
-    /*#__PURE__*/React.createElement("p", { className: "tramo-nota" },
-      "Lo definís vos mirando la tabla de arriba. El panel no lo escribe: solo te dice qué implica."),
-    /*#__PURE__*/React.createElement("div", { className: "costo-out-grid" },
-      /*#__PURE__*/React.createElement(CampoInput, {
-        label: "ROAS objetivo",
-        value: roasTexto,
-        onChange: (v) => guardar({ roasObjetivo: v })
-      })),
-    veredicto);
-
-  const avisoStock = (stock && rol && rol !== 'sin_ads' && rol !== 'rentabilidad' && stock.estado && stock.estado.nivel !== 'green')
-    ? /*#__PURE__*/React.createElement("div", { className: "control-desc" },
-        `Ojo con el stock: tenés ${stock.disponible} u disponibles${stock.enCaminoTotal ? ' y ' + stock.enCaminoTotal + ' en camino' : ''}, el mínimo es ${stock.Min} y alcanza ${stock.alcanzaDias != null ? stock.alcanzaDias + ' días' : '—'} (${stock.estado.palabra}). ` +
-        `Empujar esta publicación con objetivo de ${(ROLES_ADS.find(r => r.id === rol) || {}).label} ` +
-        `es pagar publicidad para quebrar antes. Si tenés un lote en camino que el panel no conoce, ignoralo.`)
-    : null;
-
-  const nota = /*#__PURE__*/React.createElement("div", { className: "derivacion" },
-    /*#__PURE__*/React.createElement("h4", null, "Nota"),
-    /*#__PURE__*/React.createElement("textarea", {
-      className: "ads-nota",
-      rows: 2,
-      value: pub.nota || '',
-      placeholder: "Por qué elegiste este objetivo, qué estás probando, qué mirar en el próximo ciclo…",
-      onChange: (e) => guardar({ nota: e.target.value })
-    }));
-
-  return /*#__PURE__*/React.createElement("div", { className: "costo-card" },
-    cabecera, bloqueRol, avisoStock, bloqueMargen, tabla, bloqueRoas, nota);
-}
-
-
-// ---- Campañas reales de Mercado Ads, traídas por el backend ----
-const ESTRATEGIAS_ML = {
-  visibility: 'Visibilidad', increase: 'Crecimiento', profitability: 'Rentabilidad'
-};
-function metricasDerivadas(m) {
-  if (!m) return null;
-  const imp = Number(m.impresiones) || 0, cl = Number(m.clics) || 0;
-  const inv = Number(m.inversion) || 0, ing = Number(m.ingresos) || 0;
-  const v = Number(m.ventas) || 0;
-  return {
-    imp, cl, inv, ing, v,
-    ctr: imp > 0 ? cl / imp * 100 : null,
-    conv: cl > 0 ? v / cl * 100 : null,
-    cpc: cl > 0 ? inv / cl : null,
-    costoVenta: v > 0 ? inv / v : null,
-    roasReal: inv > 0 ? ing / inv : null,
-    acosReal: ing > 0 ? inv / ing * 100 : null
-  };
-}
-
-function CampanaCard({ c, productos, detalle, onVerDetalle }) {
-  const d = metricasDerivadas(c.metricas);
-
-  // Cruce con Costos: el piso de cada publicación de la campaña.
-  const anuncios = (c.anuncios || []).map(a => {
-    const p = productos.find(x => x.mlItemId && x.mlItemId === a.item_id);
-    const da = p ? datosAdsDe(p) : null;
-    return { ...a, enCostos: !!p, piso: da && da.piso ? da.piso : null };
-  });
-  // El peor alumno manda: el ROAS de la campaña no puede bajar del piso más
-  // exigente de las publicaciones que tiene adentro.
-  const pisos = anuncios.map(a => a.piso).filter(x => x != null);
-  const pisoExigente = pisos.length ? Math.max(...pisos) : null;
-
-  let estadoCampana = null;
-  if (d && d.roasReal != null && pisoExigente != null) {
-    if (d.roasReal < pisoExigente) estadoCampana = ['rojo', 'Debajo del piso: la campaña vende a pérdida en su peor publicación.'];
-    else if (c.roas_objetivo && d.roasReal < c.roas_objetivo * 0.9) estadoCampana = ['amarillo', 'Rentable pero por debajo del objetivo configurado.'];
-    else if (c.roas_objetivo && d.roasReal > c.roas_objetivo * 1.3) estadoCampana = ['azul', 'Muy por encima del objetivo: conservador, hay margen para ganar volumen.'];
-    else estadoCampana = ['verde', 'En equilibrio con el objetivo.'];
-  }
-  const colorEstado = estadoCampana ? { rojo: 'red', amarillo: 'amber', verde: 'green', azul: 'blue' }[estadoCampana[0]] : null;
-
-  const kpi = (etq, val, sub, tipo) => /*#__PURE__*/React.createElement("div", {
-    key: etq, className: "kpi-card" + (tipo ? " kpi-" + tipo : "")
-  }, /*#__PURE__*/React.createElement("div", { className: "kpi-label" }, etq),
-     /*#__PURE__*/React.createElement("div", { className: "kpi-value" }, val),
-     sub ? /*#__PURE__*/React.createElement("div", { className: "kpi-sub" }, sub) : null);
-
-  const num = (x, dec) => x == null ? '—' : Number(x).toLocaleString('es-AR', { maximumFractionDigits: dec == null ? 0 : dec });
-
-  // En el detalle, las mismas fichas y en el mismo orden en que las muestra Mercado Ads.
-  const tiles = !d ? null : (detalle
-    ? [
-        kpi('Impresiones', num(d.imp)),
-        kpi('Clics', num(d.cl)),
-        kpi('CTR', d.ctr != null ? pct(d.ctr) : '—', 'clics / impresiones'),
-        kpi('Inversión', money(d.inv)),
-        kpi('CPC', d.cpc != null ? money(d.cpc) : '—', 'costo por clic'),
-        kpi('Ingresos por publicidad', money(d.ing)),
-        kpi('Ventas por publicidad', num(d.v)),
-        kpi('Conversión', d.conv != null ? pct(d.conv) : '—', 'ventas / clics'),
-        kpi('ROAS real', d.roasReal != null ? fmtRoas(d.roasReal) : '—',
-          d.acosReal != null ? 'ACOS ' + pct(d.acosReal) : null, colorEstado),
-        kpi('Costo por venta', d.costoVenta != null ? money(d.costoVenta) : '—',
-          'inversión / ventas'),
-      ]
-    : [
-        kpi('Inversión', money(d.inv), d.imp ? num(d.imp) + ' impresiones' : null),
-        kpi('Ingresos por ads', money(d.ing), d.v ? num(d.v) + ' ventas atribuidas' : null),
-        kpi('ROAS real', d.roasReal != null ? fmtRoas(d.roasReal) : '—',
-          d.acosReal != null ? 'ACOS ' + pct(d.acosReal) : null, colorEstado),
-        kpi('Costo por venta', d.costoVenta != null ? money(d.costoVenta) : '—',
-          d.cpc != null ? 'CPC ' + money(d.cpc) : null),
-        kpi('Embudo', (d.ctr != null ? pct(d.ctr) : '—') + ' · ' + (d.conv != null ? pct(d.conv) : '—'),
-          'CTR · conversión'),
-      ]);
-
-  const columnas = detalle
-    ? ['Publicación', 'Estado', 'Impresiones', 'Clics', 'CTR', 'CPC', 'Inversión', 'Ventas', 'Ingresos', 'ROAS', 'ACOS', 'Piso']
-    : ['Publicación', 'Estado', 'Ventas', 'Inversión', 'Ingresos', 'ROAS real', 'Piso'];
-
-  const filaAnuncio = (a, i) => {
-    const m = metricasDerivadas(a.metricas);
-    const roasA = m && m.roasReal != null ? m.roasReal : null;
-    const mal = roasA != null && a.piso != null && roasA < a.piso;
-    const celdaPiso = /*#__PURE__*/React.createElement("td", {
-      key: "piso", className: a.enCostos && a.piso == null ? 'queda-cero' : ''
-    }, a.piso != null ? fmtRoas(a.piso) : (a.enCostos ? 'margen inviable' : 'no está en Precios'));
-    const tds = detalle ? [
-      /*#__PURE__*/React.createElement("td", { key: "t", className: "campana-item-titulo" }, a.titulo || a.item_id || '—'),
-      /*#__PURE__*/React.createElement("td", { key: "e" }, a.estado || '—'),
-      /*#__PURE__*/React.createElement("td", { key: "i" }, m ? num(m.imp) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "c" }, m ? num(m.cl) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "ctr" }, m && m.ctr != null ? pct(m.ctr) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "cpc" }, m && m.cpc != null ? money(m.cpc) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "inv" }, m && m.inv ? money(m.inv) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "v" }, m && m.v != null ? num(m.v) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "ing" }, m && m.ing ? money(m.ing) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "r", className: mal ? 'queda-cero' : '' },
-        roasA != null ? fmtRoas(roasA) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "a" }, m && m.acosReal != null ? pct(m.acosReal) : '—'),
-      celdaPiso,
-    ] : [
-      /*#__PURE__*/React.createElement("td", { key: "t", className: "campana-item-titulo" }, a.titulo || a.item_id || '—'),
-      /*#__PURE__*/React.createElement("td", { key: "e" }, a.estado || '—'),
-      /*#__PURE__*/React.createElement("td", { key: "v" }, m && m.v != null ? num(m.v) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "inv" }, m && m.inv ? money(m.inv) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "ing" }, m && m.ing ? money(m.ing) : '—'),
-      /*#__PURE__*/React.createElement("td", { key: "r", className: mal ? 'queda-cero' : '' },
-        roasA != null ? fmtRoas(roasA) : '—'),
-      celdaPiso,
-    ];
-    return /*#__PURE__*/React.createElement("tr", { key: a.item_id || i }, tds);
-  };
-
-  return /*#__PURE__*/React.createElement("div", { className: "costo-card campana-card" },
-    /*#__PURE__*/React.createElement("div", { className: "costo-card-header" },
-      /*#__PURE__*/React.createElement("h3", { className: "costo-card-title" }, c.nombre),
-      /*#__PURE__*/React.createElement("span", {
-        className: "chip" + (String(c.estado) === 'active' ? ' ok' : '')
-      }, c.estado === 'active' ? 'activa' : (c.estado || 's/d'))),
-    !detalle && onVerDetalle && /*#__PURE__*/React.createElement("button", {
-      type: "button", className: "ver-detalle-btn", onClick: () => onVerDetalle(c.id)
-    }, "Ver detalle y Controles semanales →"),
-    /*#__PURE__*/React.createElement("div", { className: "sync-linea" },
-      (c.estrategia ? 'Estrategia: ' + (ESTRATEGIAS_ML[c.estrategia] || c.estrategia) + ' · ' : '') +
-      (c.presupuesto_diario != null ? 'Presupuesto diario: ' + money(c.presupuesto_diario) + ' · ' : '') +
-      (c.acos_objetivo != null ? 'ACOS objetivo: ' + pct(c.acos_objetivo) + ' (ROAS ' + (c.roas_objetivo || '—') + ')' : 'Sin objetivo informado')),
-    pisoExigente != null && /*#__PURE__*/React.createElement("div", { className: "sync-linea" },
-      "Piso de esta campaña (la publicación más exigente): ROAS ",
-      /*#__PURE__*/React.createElement("b", null, fmtRoas(pisoExigente)),
-      c.roas_objetivo && c.roas_objetivo < pisoExigente
-        ? ' — el objetivo configurado está POR DEBAJO de este piso.' : ''),
-    estadoCampana && /*#__PURE__*/React.createElement("div", {
-      className: estadoCampana[0] === 'rojo' ? 'control-desc aviso-rojo-txt'
-        : (estadoCampana[0] === 'amarillo' ? 'control-desc' : 'control-ok')
-    }, (d && d.roasReal != null ? 'ROAS real ' + fmtRoas(d.roasReal) + ' · ' : '') + estadoCampana[1]),
-    !estadoCampana && d && d.roasReal != null && pisoExigente == null &&
-      /*#__PURE__*/React.createElement("div", { className: "control-desc aviso-rojo-txt" },
-        "ROAS real " + fmtRoas(d.roasReal) + " · No se puede evaluar: ninguna publicación de esta campaña tiene margen viable en Precios. Si el margen es cero o negativo, la campaña pierde plata con cualquier ROAS."),
-    tiles ? /*#__PURE__*/React.createElement("div", {
-      className: "kpi-row campana-kpis" + (detalle ? " campana-kpis-detalle" : "")
-    }, tiles) : /*#__PURE__*/React.createElement("div", { className: "sync-aviso" },
-      "ML no devolvió métricas para esta campaña en el período pedido."),
-    anuncios.length > 0 && /*#__PURE__*/React.createElement("div", { className: "table-scroll" },
-      /*#__PURE__*/React.createElement("table", { className: "escalera-tabla" },
-        /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null,
-          columnas.map(h => /*#__PURE__*/React.createElement("th", { key: h }, h)))),
-        /*#__PURE__*/React.createElement("tbody", null, anuncios.map(filaAnuncio)))));
-}
-
-
-
-// ---------------------------------------------------------------------------
-// CONTROLES SEMANALES por campaña — el corazón del método.
-// Cada control deja asentada la foto de las métricas + la decisión tomada.
-// La semana siguiente se registra otro control y se compara contra el anterior:
-// ahí se ve si la decisión funcionó y si la campaña avanza de fase o retrocede.
-// ---------------------------------------------------------------------------
-const FASES_ADS = [
-  { id: 'preparacion', label: 'Preparación' },
-  { id: 'lanzamiento', label: 'Lanzamiento base' },
-  { id: 'optimizacion', label: 'Optimización temprana' },
-  { id: 'escalado', label: 'Escalado' },
-  { id: 'consolidacion', label: 'Consolidación' },
-];
-const PALANCAS_ADS = [
-  { id: 'ninguna', label: 'Ninguna — dejar correr' },
-  { id: 'publicacion', label: 'Publicación (fotos, título, precio)' },
-  { id: 'presupuesto', label: 'Presupuesto' },
-  { id: 'roas', label: 'ROAS objetivo' },
-  { id: 'promocion', label: 'Promoción' },
-];
-
-// Flecha de variación contra el control anterior. "bueno" dice hacia dónde es
-// mejora: 'sube' (ventas, ROAS) o 'baja' (ACOS, CPC, costo por venta).
-function DeltaChip({ ahora, antes, bueno, esPct }) {
-  if (ahora == null || antes == null || antes === 0) return null;
-  const dif = (ahora - antes) / Math.abs(antes) * 100;
-  if (!isFinite(dif) || Math.abs(dif) < 0.05) return /*#__PURE__*/React.createElement("span", {
-    className: "delta-chip delta-igual" }, "=");
-  const sube = dif > 0;
-  const mejora = (bueno === 'sube') === sube;
-  return /*#__PURE__*/React.createElement("span", {
-    className: "delta-chip " + (mejora ? "delta-bien" : "delta-mal")
-  }, (sube ? "▲" : "▼") + Math.abs(dif).toFixed(Math.abs(dif) < 10 ? 1 : 0) + "%");
-}
-
-function ControlesCampana({ camp, cfg, setCfg, pisoExigente, productos }) {
-  const lista = ((cfg.controles || {})[camp.id] || []).slice();
-
-  // Qué se registra: la campaña completa (suma) o UNA publicación puntual.
-  // La optimización se trabaja publicación por publicación, así que el control
-  // individual es el importante; el total queda para la mirada general.
-  const [sujeto, setSujeto] = useState('campania');
-  const anuncios = camp.anuncios || [];
-  const anuncioSel = sujeto === 'campania' ? null
-    : anuncios.find(x => String(x.item_id) === String(sujeto));
-  const dAhora = metricasDerivadas(anuncioSel ? anuncioSel.metricas : camp.metricas);
-
-  // Datos de Costos y objetivo propio de la publicación elegida (si existen)
-  function productoDe(itemId) {
-    return productos.find(x => x.mlItemId && String(x.mlItemId) === String(itemId)) || null;
-  }
-  function pisoDe(itemId) {
-    if (itemId == null) return pisoExigente;
-    const p = productoDe(itemId);
-    const da = p ? datosAdsDe(p) : null;
-    return da && da.piso ? da.piso : null;
-  }
-  function objetivoDe(itemId) {
-    if (itemId == null) return camp.roas_objetivo || null;
-    const p = productoDe(itemId);
-    const def = p ? ((cfg.pubs || {})[p.id] || {}).roasObjetivo : null;
-    const n = Number(String(def == null ? '' : def).replace(',', '.'));
-    return n > 0 ? n : (camp.roas_objetivo || null);
-  }
-
-  const guardarLista = (nueva) => setCfg(prev => ({
-    ...prev,
-    controles: Object.assign({}, prev.controles, { [camp.id]: nueva })
-  }));
-
-  const registrar = () => {
-    if (!dAhora) return;
-    const itemId = anuncioSel ? anuncioSel.item_id : null;
-    const e = {
-      id: 'ctl' + Date.now(),
-      fecha: new Date().toISOString(),
-      ventana: (cfg.sync && cfg.sync.ventana) || null,
-      sujeto: itemId == null ? 'campania' : itemId,
-      sujeto_titulo: anuncioSel ? (anuncioSel.titulo || anuncioSel.item_id) : 'Campaña completa',
-      m: {
-        imp: dAhora.imp, cl: dAhora.cl, inv: dAhora.inv, ing: dAhora.ing, v: dAhora.v,
-        ctr: dAhora.ctr, conv: dAhora.conv, cpc: dAhora.cpc,
-        costoVenta: dAhora.costoVenta, roasReal: dAhora.roasReal, acosReal: dAhora.acosReal
-      },
-      roas_objetivo: objetivoDe(itemId),
-      piso: pisoDe(itemId),
-      presupuesto: camp.presupuesto_diario,
-      fase: lista.length ? lista[lista.length - 1].fase : 'optimizacion',
-      palanca: 'ninguna', decision: ''
-    };
-    guardarLista(lista.concat([e]));
-  };
-  const actualizar = (id, cambios) => guardarLista(
-    lista.map(e => e.id === id ? Object.assign({}, e, cambios) : e));
-  const borrar = (id) => {
-    if (typeof window !== 'undefined' && !window.confirm('¿Borrar este control del historial?')) return;
-    guardarLista(lista.filter(e => e.id !== id));
-  };
-
-  function indicacion(e, prev) {
-    const r = e.m.roasReal, obj = Number(e.roas_objetivo) || null;
-    const piso = e.piso != null ? e.piso : pisoExigente;
-    if (r == null) return null;
-    if (piso != null && r < piso) return ['rojo',
-      `ROAS ${fmtRoas(r)} debajo del piso ${fmtRoas(piso)}: pierde plata. ` +
-      'El método dice volver a Preparación: revisar margen, precio o publicación antes de seguir invirtiendo.'];
-    if (prev && prev.palanca && prev.palanca !== 'ninguna') {
-      const dias = Math.round((new Date(e.fecha) - new Date(prev.fecha)) / 86400000);
-      if (dias < 10) return ['amarillo',
-        `El control anterior movió una palanca (${(PALANCAS_ADS.find(p => p.id === prev.palanca) || {}).label}) hace ${dias} días. ` +
-        'El ciclo pide 10-14 días de estabilización antes de evaluar o tocar de nuevo.'];
-    }
-    if (obj && r < obj * 0.9) return ['amarillo',
-      `ROAS ${fmtRoas(r)} debajo del objetivo ${obj}. Optimización temprana: elegí UNA palanca ` +
-      '(primero publicación, después presupuesto, último ROAS), anotala acá y esperá el ciclo.'];
-    if (obj && r > obj * 1.3) return ['azul',
-      `ROAS ${fmtRoas(r)} muy por encima del objetivo ${obj}: estás siendo conservador. ` +
-      'Si el presupuesto se agota temprano, es momento de Escalado: subir presupuesto gradual o bajar ROAS de a 0,5.'];
-    return ['verde',
-      `ROAS ${fmtRoas(r)} en equilibrio con el objetivo${obj ? ' ' + obj : ''}. No tocar nada y dejar correr el ciclo.`];
-  }
-
-  const filasMetricas = [
-    ['ROAS real', e => e.m.roasReal != null ? fmtRoas(e.m.roasReal) : '—', 'roasReal', 'sube'],
-    ['ACOS', e => e.m.acosReal != null ? pct(e.m.acosReal) : '—', 'acosReal', 'baja'],
-    ['Inversión', e => money(e.m.inv), 'inv', null],
-    ['Ingresos', e => money(e.m.ing), 'ing', 'sube'],
-    ['Ventas', e => e.m.v != null ? e.m.v : '—', 'v', 'sube'],
-    ['Impresiones', e => e.m.imp != null ? Number(e.m.imp).toLocaleString('es-AR') : '—', 'imp', 'sube'],
-    ['Clics', e => e.m.cl != null ? Number(e.m.cl).toLocaleString('es-AR') : '—', 'cl', 'sube'],
-    ['CTR', e => e.m.ctr != null ? pct(e.m.ctr) : '—', 'ctr', 'sube'],
-    ['Conversión', e => e.m.conv != null ? pct(e.m.conv) : '—', 'conv', 'sube'],
-    ['CPC', e => e.m.cpc != null ? money(e.m.cpc) : '—', 'cpc', 'baja'],
-    ['Costo por venta', e => e.m.costoVenta != null ? money(e.m.costoVenta) : '—', 'costoVenta', 'baja'],
-  ];
-
-  const ordenada = lista.slice().reverse(); // más nuevo primero
-  const sujetoDeEntrada = (e) => e.sujeto || 'campania';
-
-  return /*#__PURE__*/React.createElement("div", { className: "table-section" },
-    /*#__PURE__*/React.createElement("div", { className: "table-section-header" },
-      /*#__PURE__*/React.createElement("h2", null, "Controles semanales")),
-    /*#__PURE__*/React.createElement("div", { className: "sync-barra-controles control-registro" },
-      /*#__PURE__*/React.createElement("label", { className: "sync-barra-campo control-sujeto" },
-        /*#__PURE__*/React.createElement("span", null, "Qué registrar"),
-        /*#__PURE__*/React.createElement("select", {
-          value: sujeto,
-          onChange: e => setSujeto(e.target.value)
-        },
-          /*#__PURE__*/React.createElement("option", { value: "campania" }, "Campaña completa (suma de todas)"),
-          anuncios.map(a => /*#__PURE__*/React.createElement("option", {
-            key: a.item_id, value: a.item_id
-          }, a.titulo || a.item_id)))),
-      /*#__PURE__*/React.createElement("button", {
-        type: "button", className: "add-btn", onClick: registrar, disabled: !dAhora,
-        title: dAhora ? '' : 'Sincronizá primero para tener métricas frescas'
-      }, /*#__PURE__*/React.createElement(Plus, { size: 16 }), "Registrar control")),
-    /*#__PURE__*/React.createElement("p", { className: "tramo-nota" },
-      "Cada control congela las métricas del momento y deja escrita la decisión. La optimización se " +
-      "trabaja publicación por publicación: elegí cuál registrar. Las flechas comparan siempre contra " +
-      "el control anterior DE LA MISMA publicación (o de la campaña completa)."),
-    ordenada.length === 0 && /*#__PURE__*/React.createElement("div", { className: "sub-empty" },
-      "Sin controles todavía. Sincronizá y registrá el primero: esa foto va a ser tu punto de partida."),
-    ordenada.map((e, i) => {
-      // El anterior COMPARABLE: mismo sujeto (misma publicación o campaña completa)
-      let prev = null;
-      for (let j = i + 1; j < ordenada.length; j++) {
-        if (sujetoDeEntrada(ordenada[j]) === sujetoDeEntrada(e)) { prev = ordenada[j]; break; }
-      }
-      const esUltimoDeSuSujeto = ordenada.findIndex(x => sujetoDeEntrada(x) === sujetoDeEntrada(e)) === i;
-      const ind = esUltimoDeSuSujeto ? indicacion(e, prev) : null;
-      const esCampania = sujetoDeEntrada(e) === 'campania';
-      return /*#__PURE__*/React.createElement("div", { key: e.id, className: "control-card" },
-        /*#__PURE__*/React.createElement("div", { className: "control-card-head" },
-          /*#__PURE__*/React.createElement("b", null,
-            new Date(e.fecha).toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' })),
-          /*#__PURE__*/React.createElement("span", {
-            className: "chip control-chip-sujeto" + (esCampania ? " control-chip-campania" : "")
-          }, esCampania ? "Campaña completa" : (e.sujeto_titulo || e.sujeto)),
-          e.ventana ? /*#__PURE__*/React.createElement("span", { className: "control-ventana" },
-            "período " + e.ventana.desde + " al " + e.ventana.hasta) : null,
-          /*#__PURE__*/React.createElement("span", { className: "control-config" },
-            (e.roas_objetivo ? "ROAS obj " + e.roas_objetivo : "") +
-            (e.piso != null ? " · piso " + fmtRoas(Number(e.piso)) : "") +
-            (e.presupuesto != null ? " · presup. " + money(e.presupuesto) : "")),
-          esUltimoDeSuSujeto ? /*#__PURE__*/React.createElement("span", { className: "chip ok" }, "último") : null,
-          /*#__PURE__*/React.createElement("button", {
-            type: "button", className: "icon-btn control-borrar",
-            onClick: () => borrar(e.id), "aria-label": "Borrar control"
-          }, /*#__PURE__*/React.createElement(Trash2, { size: 14 }))),
-        /*#__PURE__*/React.createElement("div", { className: "control-metricas" },
-          filasMetricas.map(([etq, fmt, clave, bueno]) =>
-            /*#__PURE__*/React.createElement("div", { key: etq, className: "control-metrica" },
-              /*#__PURE__*/React.createElement("span", { className: "control-metrica-etq" }, etq),
-              /*#__PURE__*/React.createElement("span", { className: "control-metrica-val" }, fmt(e),
-                prev && bueno ? /*#__PURE__*/React.createElement(DeltaChip, {
-                  ahora: e.m[clave], antes: prev.m[clave], bueno: bueno }) : null)))),
-        ind && /*#__PURE__*/React.createElement("div", {
-          className: ind[0] === 'rojo' ? 'control-desc aviso-rojo-txt'
-            : (ind[0] === 'amarillo' ? 'control-desc' : 'control-ok')
-        }, ind[1]),
-        /*#__PURE__*/React.createElement("div", { className: "control-decision" },
-          /*#__PURE__*/React.createElement("label", { className: "sync-barra-campo" },
-            /*#__PURE__*/React.createElement("span", null, "Fase"),
-            /*#__PURE__*/React.createElement("select", {
-              value: e.fase || 'optimizacion',
-              onChange: ev => actualizar(e.id, { fase: ev.target.value })
-            }, FASES_ADS.map(f => /*#__PURE__*/React.createElement("option", {
-              key: f.id, value: f.id }, f.label)))),
-          /*#__PURE__*/React.createElement("label", { className: "sync-barra-campo" },
-            /*#__PURE__*/React.createElement("span", null, "Palanca tocada"),
-            /*#__PURE__*/React.createElement("select", {
-              value: e.palanca || 'ninguna',
-              onChange: ev => actualizar(e.id, { palanca: ev.target.value })
-            }, PALANCAS_ADS.map(f => /*#__PURE__*/React.createElement("option", {
-              key: f.id, value: f.id }, f.label)))),
-          /*#__PURE__*/React.createElement("label", { className: "sync-barra-campo control-decision-txt" },
-            /*#__PURE__*/React.createElement("span", null, "Decisión y por qué"),
-            /*#__PURE__*/React.createElement("textarea", {
-              className: "ads-nota", rows: 2,
-              value: e.decision || '',
-              placeholder: "Qué viste, qué decidiste, qué esperás ver en el próximo control…",
-              onChange: ev => actualizar(e.id, { decision: ev.target.value })
-            }))));
-    }));
-}
-
-// Barra de sincronización de Ads: período elegible + botón. Se usa tanto en
-// "Ver todos" como adentro de cada campaña, para que siempre tengas dónde
-// actualizar. El período queda guardado y se muestra al lado del resultado:
-// si los números no coinciden con la pantalla de Mercado Ads, lo primero es
-// mirar que el período sea EL MISMO.
-function BarraSyncAds({ cfg, setCfg }) {
-  const [trayendo, setTrayendo] = useState(false);
-  const [error, setError] = useState('');
-  const op = Object.assign({ dias: 30, hasta: 'hoy' }, cfg.opciones || {});
-  const setOp = (cambios) => setCfg(prev => ({
-    ...prev, opciones: Object.assign({ dias: 30, hasta: 'hoy' }, prev.opciones, cambios) }));
-
-  const sincronizar = async () => {
-    const c = leerCfgBackend();
-    if (!c.url) { setError('Falta configurar la URL del backend (está en el módulo Investigación).'); return; }
-    setTrayendo(true); setError('');
-    try {
-      const base = c.url.replace(/\/+$/, '');
-      const resp = await fetch(base + '/api/ads?dias=' + op.dias + '&hasta=' + op.hasta,
-        { headers: c.key ? { 'x-api-key': c.key } : {} });
-      const txt = await resp.text();
-      let json; try { json = JSON.parse(txt); } catch (e) { json = { error: txt.slice(0, 300) }; }
-      if (!resp.ok && !json.habilitado) throw new Error(json.error || json.mensaje || ('HTTP ' + resp.status));
-      setCfg(prev => ({ ...prev, sync: {
-        fecha: new Date().toISOString(),
-        habilitado: json.habilitado !== false,
-        ventana: json.ventana || null,
-        mensaje: json.mensaje || null,
-        campanas: json.campanas || [],
-        diagnostico: json.diagnostico || []
-      } }));
-    } catch (e) { setError(e.message || 'No se pudo sincronizar.'); }
-    setTrayendo(false);
-  };
-
-  const s = cfg.sync;
-  return /*#__PURE__*/React.createElement("div", { className: "sync-barra" },
-    /*#__PURE__*/React.createElement("div", { className: "sync-barra-controles" },
-      /*#__PURE__*/React.createElement("label", { className: "sync-barra-campo" },
-        /*#__PURE__*/React.createElement("span", null, "Período"),
-        /*#__PURE__*/React.createElement("select", {
-          value: String(op.dias),
-          onChange: e => setOp({ dias: Number(e.target.value) })
-        }, [7, 15, 30, 60, 90].map(d => /*#__PURE__*/React.createElement("option", {
-          key: d, value: d }, "Últimos " + d + " días")))),
-      /*#__PURE__*/React.createElement("label", { className: "sync-barra-campo" },
-        /*#__PURE__*/React.createElement("span", null, "Hasta"),
-        /*#__PURE__*/React.createElement("select", {
-          value: op.hasta,
-          onChange: e => setOp({ hasta: e.target.value })
-        },
-          /*#__PURE__*/React.createElement("option", { value: "hoy" }, "hoy (incluye el día en curso)"),
-          /*#__PURE__*/React.createElement("option", { value: "ayer" }, "ayer (días completos, como ML)"))),
-      /*#__PURE__*/React.createElement("button", {
-        type: "button", className: "add-btn sync-btn", disabled: trayendo, onClick: sincronizar
-      }, trayendo ? 'Consultando…' : 'Sincronizar')),
-    error && /*#__PURE__*/React.createElement("div", { className: "competencia-error" }, error),
-    s && s.habilitado && /*#__PURE__*/React.createElement("p", { className: "competencia-fecha" },
-      "Sincronizado el " + new Date(s.fecha).toLocaleString('es-AR') +
-      (s.ventana ? " · período " + s.ventana.desde + " al " + s.ventana.hasta +
-        (s.ventana.incluye_hoy === false ? " (días completos)" : " (incluye hoy: los números siguen moviéndose)")
-        : "") + " · hora argentina"));
-}
-
-function CampanasML({ cfg, setCfg, productos, elegir }) {
-  const sync = cfg.sync || null;
-  return /*#__PURE__*/React.createElement("div", { className: "table-section" },
-    /*#__PURE__*/React.createElement("div", { className: "table-section-header" },
-      /*#__PURE__*/React.createElement("h2", null, "Campañas en Mercado Ads")),
-    /*#__PURE__*/React.createElement(BarraSyncAds, { cfg: cfg, setCfg: setCfg }),
-    !sync && /*#__PURE__*/React.createElement("p", { className: "tramo-nota" },
-      "Trae de Mercado Libre tus campañas, qué publicaciones tiene cada una y sus métricas del período elegido. Nada se carga a mano."),
-    sync && !sync.habilitado && /*#__PURE__*/React.createElement("div", { className: "control-desc" },
-      (sync.mensaje || 'La API de Publicidad no respondió.') +
-      ' Detalle del último intento: ' +
-      ((sync.diagnostico && sync.diagnostico.length)
-        ? sync.diagnostico.map(x => `${x.paso}: ${x.status || 's/c'} ${x.detalle || ''}`).slice(0, 4).join(' · ')
-        : 'sin datos.')),
-    sync && sync.habilitado && /*#__PURE__*/React.createElement(React.Fragment, null,
-      (sync.campanas || []).length === 0
-        ? /*#__PURE__*/React.createElement("p", { className: "sync-aviso" }, "La cuenta no tiene campañas creadas en Mercado Ads.")
-        : (sync.campanas || []).map(c => /*#__PURE__*/React.createElement(CampanaCard, {
-            key: c.id, c: c, productos: productos,
-            onVerDetalle: elegir ? (id) => elegir('ads', 'c' + id) : null
-          }))));
-}
-
-function AdsPanel({ productos, stockProductos, cfg, setCfg, seleccion, elegir }) {
-  const politica = Object.assign({}, POLITICA_DEFECTO, cfg.politica || {});
-  const pubs = cfg.pubs || {};
-
-  const setPolitica = (id, valor) => setCfg(prev => ({
-    ...prev,
-    politica: Object.assign({}, POLITICA_DEFECTO, prev.politica || {}, { [id]: valor })
-  }));
-  const guardarPub = (idProd, cambios) => setCfg(prev => ({
-    ...prev,
-    pubs: Object.assign({}, prev.pubs, {
-      [idProd]: Object.assign({}, (prev.pubs || {})[idProd], cambios)
-    })
-  }));
-
-  // ¿La selección del menú es una campaña sincronizada?
-  const campanas = (cfg.sync && cfg.sync.campanas) || [];
-  const campSel = seleccion ? campanas.find(c => 'c' + c.id === String(seleccion)) : null;
-  const lista = productos;
-
-  const bloquePolitica = /*#__PURE__*/React.createElement("div", { className: "table-section" },
-    /*#__PURE__*/React.createElement("div", { className: "table-section-header" },
-      /*#__PURE__*/React.createElement("h2", null, "Tu política — qué parte del margen le entregás a Ads")),
-    /*#__PURE__*/React.createElement("p", { className: "tramo-nota" },
-      "Se define una sola vez y vale para toda la cuenta. No calcula el ROAS por vos: marca en la tabla de cada ",
-      "publicación qué nivel corresponde al objetivo que elegiste. Nunca llega a 100%: ahí no ganás nada."),
-    /*#__PURE__*/React.createElement("div", { className: "costo-out-grid" },
-      ['visibilidad', 'crecimiento', 'rentabilidad'].map(id => /*#__PURE__*/React.createElement(CampoInput, {
-        key: id,
-        label: (ROLES_ADS.find(r => r.id === id) || {}).label,
-        value: String(politica[id]),
-        onChange: (v) => setPolitica(id, v)
-      }))));
-
-  // ---- Vista de UNA campaña, con el mismo orden de métricas que Mercado Ads ----
-  if (campSel) {
-    return /*#__PURE__*/React.createElement("div", { className: "module-panel" },
-      /*#__PURE__*/React.createElement("div", { className: "module-header" },
-        /*#__PURE__*/React.createElement("h1", null, campSel.nombre),
-        /*#__PURE__*/React.createElement("p", null,
-          "Campaña de Mercado Ads · métricas del período sincronizado. Elegí \"Ver todos\" en el menú para volver.")),
-      /*#__PURE__*/React.createElement(BarraSyncAds, { cfg: cfg, setCfg: setCfg }),
-      /*#__PURE__*/React.createElement(CampanaCard, {
-        c: campSel, productos: productos, detalle: true }),
-      /*#__PURE__*/React.createElement(ControlesCampana, {
-        camp: campSel, cfg: cfg, setCfg: setCfg, productos: productos,
-        pisoExigente: (function () {
-          const ps = (campSel.anuncios || []).map(a => {
-            const p = productos.find(x => x.mlItemId && x.mlItemId === a.item_id);
-            const da = p ? datosAdsDe(p) : null;
-            return da && da.piso ? da.piso : null;
-          }).filter(Boolean);
-          return ps.length ? Math.max(...ps) : null;
-        })() }),
-      /*#__PURE__*/React.createElement("p", { className: "tramo-nota" },
-        "El objetivo, el margen y el piso de cada publicación se definen una sola vez en \"Ver todos\"."));
-  }
-
-  return /*#__PURE__*/React.createElement("div", { className: "module-panel" },
-    /*#__PURE__*/React.createElement("div", { className: "module-header" },
-      /*#__PURE__*/React.createElement("h1", null, "Ads"),
-      /*#__PURE__*/React.createElement("p", null, MODULE_DESC.ads)),
-    bloquePolitica,
-    /*#__PURE__*/React.createElement(CampanasML, {
-      cfg: cfg, setCfg: setCfg, productos: productos, elegir: elegir }),
-    /*#__PURE__*/React.createElement("div", { className: "table-section-header" },
-      /*#__PURE__*/React.createElement("h2", null, "Publicaciones")),
-    productos.length === 0
-      ? /*#__PURE__*/React.createElement("div", { className: "sub-empty" },
-          "No hay publicaciones cargadas en Precios todavía. La lista de Ads sale de ahí, para que el margen sea siempre el mismo número en los dos módulos.")
-      : /*#__PURE__*/React.createElement("div", { className: "costo-cards-grid" },
-          lista.map(p => {
-            // Stock de la familia de la publicación (misma función que Hoy, Stock y la ficha).
-            const fs = p.mlItemId ? stockDePublicacion(p.mlItemId, stockProductos, productos) : null;
-            const stock = fs && fs.r ? { ...fs.r, estado: fs.estado } : null;
-            return /*#__PURE__*/React.createElement(FichaAds, {
-              key: p.id,
-              p: p,
-              pub: pubs[p.id] || {},
-              guardar: (c) => guardarPub(p.id, c),
-              politica: politica,
-              stock: stock
-            });
-          })));
-}
-
 // ---------- Calculadora de Costo Rápido ----------
 // Módulo standalone: misma cascada de landed cost que Investigación
 // (calcularCotizacion, un solo renglón), pero sin cotización formal — no se
@@ -8368,8 +7572,7 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
   try { ult = JSON.parse(window.localStorage.getItem('jopex_ultima_sync') || '{}'); } catch (e) {}
   const fuentes = [
     { k: 'Stock', iso: ult.stock },
-    { k: 'Precios', iso: ult.costos },
-    { k: 'Ads', iso: adsCfg && adsCfg.sync ? adsCfg.sync.fecha : null }
+    { k: 'Precios', iso: ult.costos }
   ].map(f => ({ ...f, viejo: !f.iso || (ahora - new Date(f.iso).getTime()) > 24 * 3600 * 1000 }));
 
   // ---- Stock: una fila por familia o SKU suelto ----
@@ -8491,10 +7694,6 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
   const tot = ventas.reduce((t, x) => ({ ayer: t.ayer + x.ayer, u7: t.u7 + x.u7, p7: t.p7 + x.p7 }), { ayer: 0, u7: 0, p7: 0 });
   const delta = (a, b) => (b > 0 ? Math.round((a - b) / b * 100) : null);
 
-  // ---- Ads ----
-  const camps = ((adsCfg && adsCfg.sync && adsCfg.sync.campanas) || []).map(c => ({ c, d: metricasDerivadas(c.metricas) }));
-  const adsVencido = fuentes[2].viejo;
-
   // ---- Actualizar todo ----
   const actualizarTodo = async () => {
     const cfg = leerCfgBackend();
@@ -8504,7 +7703,7 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
     const tareas = [
       ['Precios', async () => { const r = await traerCostosML(cfg, productos); setProductos(r.copia); }],
       ['Stock', async () => { const r = await traerStockML(cfg, stockProductos); setStockProductos(r.copia); }],
-      ['Ads', async () => {
+      ['Publicidad (para el margen)', async () => {
         const base = cfg.url.replace(/\/+$/, '');
         const resp = await fetch(base + '/api/ads?dias=' + op.dias + '&hasta=' + op.hasta, { headers: cfg.key ? { 'x-api-key': cfg.key } : {} });
         const txt = await resp.text();
@@ -8646,15 +7845,6 @@ function HoyPanel({ productos, productosCosto, setProductos, stockProductos, set
       h('div', { className: 'muted hoy-nota' }, 'Unidades vendidas; en las familias, collares equivalentes (pack x2 = 2). Se cuentan días completos hasta ayer.')
     )),
 
-    bloque('4. Ads', 'Ir a Ads', () => irA('ads', ''), h('div', null,
-      adsVencido && h('div', { className: 'hoy-aviso' }, 'Los datos de Ads son del ' + fmtFecha(adsCfg && adsCfg.sync ? adsCfg.sync.fecha : null) + ': tocá "Actualizar todo" para traer los de hoy.'),
-      camps.length === 0 ? vacio('No hay campañas sincronizadas.') : camps.map(({ c, d }) => {
-        const bajo = d && d.roasReal != null && c.roas_objetivo && d.roasReal < c.roas_objetivo;
-        return fila('c' + c.id, h('span', null, h('span', { className: 'hoy-punto hoy-punto-' + (c.estado === 'active' ? (bajo ? 'red' : 'green') : 'gris') }), c.nombre),
-          d ? h('span', null, 'Inversión ' + money(d.inv) + ' · ventas ' + d.v + ' · ROAS ', h('b', { className: bajo ? 'hoy-mal' : '' }, d.roasReal != null ? fmtRoas(d.roasReal) : '—'), ' (objetivo ' + (c.roas_objetivo != null ? c.roas_objetivo : '—') + ')') : '—',
-          () => irA('ads', String(c.id)));
-      }))),
-
     // 'Preguntas y reclamos' se saca hasta que exista el permiso de ML (especificación 21/12).
     null);
 }
@@ -8675,8 +7865,7 @@ const DASH_PERIODOS = [
 const DASH_SECCIONES = [
   { id: 'dia', label: 'Ganancia del día' },
   { id: 'negocio', label: 'Negocio General' },
-  { id: 'ventas', label: 'Ventas' },
-  { id: 'publicidad', label: 'Publicidad' }
+  { id: 'ventas', label: 'Ventas' }
 ];
 const DASH_MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
 const DASH_REPUTACION = {
@@ -9154,58 +8343,6 @@ function DashboardPanel({ productosCosto, seleccion, irA, titulo }) {
           Object.keys(cuotas).map(Number).filter(n => n > 1).sort((a, b) => a - b).map(n =>
             fila('n' + n, n + ' cuotas', h('span', null, h('b', null, cuotas[n]), ' · ' + dashPct1(pctDe(cuotas[n], pagadas.length))))),
           enCuotas === 0 && h('div', { className: 'muted hoy-nota' }, 'Sin ventas en cuotas en el período.'))))));
-
-  if (ver('publicidad')) secciones.push(bloque('publicidad', 'Publicidad',
-    !adsObj
-      ? h('div', { className: 'sub-empty' }, 'Sin datos de Mercado Ads en el período (sin inversión, o Mercado Libre no respondió — mirá el diagnóstico al final de la página).')
-      : h('div', null,
-        (() => {
-          const roas = adsObj.inversion > 0 ? adsObj.ingresos / adsObj.inversion : null;
-          const acos = adsObj.ingresos > 0 ? adsObj.inversion / adsObj.ingresos * 100 : null;
-          const tacos = cur.fact > 0 ? adsObj.inversion / cur.fact * 100 : null;
-          const ctr = adsObj.impresiones > 0 ? adsObj.clics / adsObj.impresiones * 100 : null;
-          const cvrAds = adsObj.clics > 0 ? adsObj.ventas / adsObj.clics * 100 : null;
-          const cpc = adsObj.clics > 0 ? adsObj.inversion / adsObj.clics : null;
-          const cpa = adsObj.ventas > 0 ? adsObj.inversion / adsObj.ventas : null;
-          // Margen antes de Ads (igual que el margen del período, pero sin restar Ads): hasta dónde
-          // podés pagar de ROAS sin perder plata en la venta.
-          const margenAntesAds = cur.fact > 0 ? (cur.ingresoNeto - cur.cmv) / cur.fact : null;
-          const roasEq = margenAntesAds > 0 ? 1 / margenAntesAds : null;
-          const zona = roas == null || roasEq == null ? 'na' : roas < roasEq ? 'red' : roas < roasEq * 1.15 ? 'amber' : 'green';
-          const zonaTxt = { red: 'Te hace perder en cada venta', amber: 'Margen muy fino', green: 'Te deja ganancia', na: 'Sin margen calculable todavía' }[zona];
-          const orgUnid = Math.max(0, cur.unidades - adsObj.ventas);
-          return h(React.Fragment, null,
-            h('div', { className: 'kpi-row dash-kpis' },
-              kpi('inv', 'Inversión en Ads', dm(Math.round(adsObj.inversion)), varTxt(adsObj.inversion, adsAnt), 'blue', tag('Ads', 'api')),
-              kpi('roas', 'ROAS', roas != null ? roas.toLocaleString('es-AR', { maximumFractionDigits: 2 }) + 'x' : '—',
-                roasEq != null ? 'Equilibrio ' + roasEq.toLocaleString('es-AR', { maximumFractionDigits: 2 }) + 'x · ' + zonaTxt : zonaTxt,
-                zona === 'red' ? 'red' : zona === 'amber' ? 'amber' : zona === 'green' ? 'green' : 'blue'),
-              kpi('acos', 'ACOS', dashPct1(acos), 'inversión / ventas por Ads', 'blue'),
-              kpi('tacos', 'TACOS', dashPct1(tacos), 'inversión / facturación total', 'blue')),
-            h('div', { className: 'dash-grid2' },
-              h('div', null,
-                h('h3', { className: 'hoy-sub' }, 'Del impacto a la venta'),
-                fila('imp', 'Impresiones', h('b', null, Math.round(adsObj.impresiones).toLocaleString('es-AR'))),
-                fila('ctr', 'Clics' + (ctr != null ? ' · CTR ' + dashPct1(ctr) : ''), h('b', null, Math.round(adsObj.clics).toLocaleString('es-AR'))),
-                fila('cvr', 'Ventas por Ads' + (cvrAds != null ? ' · conversión ' + dashPct1(cvrAds) : ''), h('b', null, Math.round(adsObj.ventas))),
-                fila('cpc', 'CPC (costo por clic)', h('b', null, cpc != null ? dm(Math.round(cpc)) : '—')),
-                fila('cpa', 'CPA (costo por venta)', h('b', null, cpa != null ? dm(Math.round(cpa)) : '—')),
-                h('div', { className: 'muted hoy-nota' }, data.ads.nota || 'Según Mercado Ads, sin IVA.')),
-              h('div', null,
-                h('h3', { className: 'hoy-sub' }, 'Origen de tus unidades vendidas'),
-                fila('oa', 'Vendidas por Ads', h('span', null, h('b', null, adsObj.ventas), ' · ' + dashPct1(pctDe(adsObj.ventas, cur.unidades)))),
-                fila('oo', 'Orgánicas', h('span', null, h('b', null, orgUnid), ' · ' + dashPct1(pctDe(orgUnid, cur.unidades)))),
-                h('h3', { className: 'hoy-sub', style: { marginTop: 14 } }, 'Venta directa e indirecta (vía Ads)'),
-                fila('dir', 'Directa (el producto anunciado)', h('span', null, h('b', null, dm(Math.round(adsObj.monto_directo))), ' · ' + Math.round(adsObj.ventas_directas) + ' u')),
-                fila('ind', 'Indirecta (otro producto tuyo)', h('span', null, h('b', null, dm(Math.round(adsObj.monto_indirecto))), ' · ' + Math.round(adsObj.ventas_indirectas) + ' u')))),
-            h('h3', { className: 'hoy-sub', style: { marginTop: 18 } }, 'Inversión (barras) y facturación total (línea) por día'),
-            h(DashGraficoDias, {
-              dias: diasPeriodo,
-              barras: diasPeriodo.map(d => Math.round(adsDia[d] || 0)),
-              linea: diasPeriodo.map(d => Math.round(dashAgregar(ord, d, d, costoDe).fact))
-            }),
-            h('div', { className: 'muted hoy-nota' }, 'Pendiente: competitividad (ganado / perdido por ranking / perdido por presupuesto) — todavía no está confirmado qué métrica de Mercado Libre la trae.'));
-        })())));
 
   return h('div', { className: 'module-panel hoy-panel' }, cabecera, barraPeriodos,
     error && h('div', { className: 'hoy-aviso' }, 'No se pudo actualizar: ' + error + '. Se muestran los últimos datos cargados.'),
@@ -10057,13 +9194,6 @@ function ModulePanel({
     irA: irA,
     titulo: ((DASH_SECCIONES.find(s => s.id === sel.dashboard) || {}).label) || 'Tablero completo'
   });
-  // Ads > Resultados por período: la sección Publicidad del ex Dashboard.
-  if (moduleId === 'ads_resultados') return /*#__PURE__*/React.createElement(DashboardPanel, {
-    productosCosto: productosCosto,
-    seleccion: 'publicidad',
-    irA: irA,
-    titulo: 'Resultados de publicidad'
-  });
   if (moduleId === 'investigacion') return /*#__PURE__*/React.createElement(InvestigacionPanel, {
     productos: productos,
     setProductos: setProductos,
@@ -10078,14 +9208,6 @@ function ModulePanel({
     setProductos: setStockProductos,
     seleccion: sel.stock,
     cotizaciones: cotizaciones
-  });
-  if (moduleId === 'ads') return /*#__PURE__*/React.createElement(AdsPanel, {
-    productos: productosCosto,
-    stockProductos: stockProductos,
-    cfg: adsCfg,
-    setCfg: setAdsCfg,
-    seleccion: sel.ads,
-    elegir: elegir
   });
   if (moduleId === 'tiendanube') return /*#__PURE__*/React.createElement(TiendaNubePanel, {
     productos: productosCosto
@@ -10391,7 +9513,8 @@ function JopexPanel() {
     try {
       // Al abrir el panel (sesión nueva del navegador) se arranca en Hoy; después se recuerda el módulo.
       if (!window.sessionStorage.getItem('jopex_sesion_iniciada')) return 'hoy';
-      return window.localStorage.getItem('jopex_active_module') || 'costos';
+      const g = window.localStorage.getItem('jopex_active_module') || 'costos';
+      return g === 'ads' || g === 'ads_resultados' ? 'hoy' : g;
     } catch (e) {
       return 'costos';
     }
@@ -10477,8 +9600,8 @@ function JopexPanel() {
   const [adsCfg, setAdsCfg] = useState(() => {
     try {
       const s = window.localStorage.getItem('jopex_ads');
-      return s ? JSON.parse(s) : { politica: POLITICA_DEFECTO, pubs: {} };
-    } catch (e) { return { politica: POLITICA_DEFECTO, pubs: {} }; }
+      return s ? JSON.parse(s) : {};
+    } catch (e) { return {}; }
   });
   React.useEffect(() => {
     try {
@@ -10573,23 +9696,6 @@ function JopexPanel() {
     });
     return items;
   })();
-  // El submenú de Ads lista las CAMPAÑAS sincronizadas de Mercado Ads,
-  // igual que la pantalla de campañas de ML. Sin sincronizar, no hay submenú.
-  const campanasSync = (adsCfg.sync && adsCfg.sync.campanas) || [];
-  const subAds = campanasSync.length ? campanasSync.map(c => {
-    const anuncios = (c.anuncios || []);
-    // Piso de la campaña: la publicación más exigente que tiene adentro.
-    const pisos = anuncios.map(a => {
-      const p = productos.find(x => x.mlItemId && x.mlItemId === a.item_id);
-      const da = p ? datosAdsDe(p) : null;
-      return da && da.piso ? da.piso : null;
-    }).filter(Boolean);
-    const piso = pisos.length ? Math.max(...pisos) : null;
-    const m = metricasDerivadas(c.metricas);
-    const alerta = !!(m && m.roasReal != null && piso != null && m.roasReal < piso) ||
-      !!(c.roas_objetivo && piso != null && c.roas_objetivo < piso);
-    return { id: 'c' + c.id, label: (c.nombre || ('Campaña ' + c.id)).slice(0, 34), alerta };
-  }) : null;
   const clavesInv = [];
   const vistos = {};
   cotizaciones.forEach(c => {
@@ -10631,10 +9737,6 @@ function JopexPanel() {
     if (g === 'flex') return [
       { key: '__prevflex', label: 'Despachos y pagos a Novaflex', activo: active === 'prevision_flex', onClick: () => irPantalla('prevision_flex') },
       { key: '__envios', especial: true, label: 'Control de envíos por semana', activo: active === 'envios', onClick: () => irPantalla('envios') }
-    ];
-    if (g === 'ads') return [
-      { key: '__camp', label: 'Campañas', activo: active === 'ads', onClick: () => irPantalla('ads', 'ads', '') },
-      { key: '__res', especial: true, label: 'Resultados por período', activo: active === 'ads_resultados', onClick: () => irPantalla('ads_resultados') }
     ];
     return null;
   };
@@ -12428,7 +11530,7 @@ function JopexPanel() {
         "aria-expanded": sub ? String(abierto) : undefined,
         onClick: () => {
           // Si venías de otro grupo, abre su pantalla principal. Si ya estabas en el grupo, no te saca de donde estás.
-          if (['costos', 'stock', 'investigacion', 'ads'].includes(m.id)) elegir(m.id, '');
+          if (['costos', 'stock', 'investigacion'].includes(m.id)) elegir(m.id, '');
           if (!enEsteGrupo || !sub) setActive(PANTALLA_INICIAL_DE[m.id] || m.id);
           // Con submenú: despliega este grupo y pliega el resto (o alterna si ya estabas acá).
           // Sin submenú no hay nada que desplegar: se pliega todo y en el celular cerramos el cajón.
