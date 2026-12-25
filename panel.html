@@ -5859,7 +5859,13 @@ function StockFamiliaML({ famSel, flexLocal }) {
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     return j;
   };
-  React.useEffect(() => { pedir('/api/familia-stock/ultimo').then(j => setUltimo(j[nombre] || null)).catch(() => {}); }, [nombre]);
+  const [errorUltimo, setErrorUltimo] = useState('');
+  React.useEffect(() => { pedir('/api/familia-stock/ultimo').then(j => { setErrorUltimo(''); setUltimo(j[nombre] || null); }).catch(e => setErrorUltimo(e.message)); }, [nombre]);
+  // Plegado por defecto: se ve una sola línea y el detalle se abre con "Ver detalle" (pedido del usuario,
+  // 25/12/2026: "menos es más"). Se recuerda en este aparato lo que eligió.
+  const CLAVE_ABIERTO = 'jopex_ui_publicado_ml_abierto';
+  const [abierto, setAbierto] = useState(() => { try { return window.localStorage.getItem(CLAVE_ABIERTO) === '1'; } catch (e) { return false; } });
+  const alternar = () => setAbierto(a => { const n = !a; try { window.localStorage.setItem(CLAVE_ABIERTO, n ? '1' : '0'); } catch (e) {} return n; });
   const correr = async (aplicar) => {
     setCargando(true); setError(''); setConfirmar(false);
     try {
@@ -5869,11 +5875,31 @@ function StockFamiliaML({ famSel, flexLocal }) {
   };
   const mostrar = prev || ultimo;
   const aCambiar = prev ? prev.publicaciones.filter(x => x.accion === 'cambiaría').length : 0;
+  // La línea de resumen: solo llama la atención si algo falló o no coincide.
+  const pubsUlt = (ultimo && ultimo.publicaciones) || [];
+  const conProblema = pubsUlt.filter(x => x.error || x.aviso || /^error/.test(x.accion || ''));
+  const conDiferencia = pubsUlt.filter(x => x.accion === 'cambiaría');
+  const actualizadas = pubsUlt.filter(x => /^actualizado/.test(x.accion || ''));
+  let estadoLinea = 'sin cambios';
+  let alertaLinea = false;
+  if (errorUltimo) { estadoLinea = 'no se pudo leer la última actualización (' + errorUltimo + ')'; alertaLinea = true; }
+  else if (!ultimo) estadoLinea = 'todavía no hay una actualización registrada';
+  else if (conProblema.length) { estadoLinea = conProblema.length + ' publicación(es) con problema: ' + conProblema.slice(0, 3).map(x => x.sku + ' (' + (x.error || x.aviso || x.accion) + ')').join(', '); alertaLinea = true; }
+  else if (conDiferencia.length) { estadoLinea = conDiferencia.length + ' publicación(es) no coinciden con lo calculado'; alertaLinea = true; }
+  else if (actualizadas.length) estadoLinea = actualizadas.length + ' publicación(es) actualizada(s)';
+  const publicadoLinea = ultimo && ultimo.flex ? ultimo.flex.publicado : flexLocal;
+  const lineaResumen = 'Publicado en ML: ' + publicadoLinea + ' u en Flex' +
+    (ultimo && ultimo.aplicado ? ' · actualizado ' + fechaHoraCorta(ultimo.generado_en) : '') + ' · ' + estadoLinea +
+    (!cfg.activo ? ' · actualización automática apagada' : '');
+  const ayuda = 'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca. Descuentan las ventas con código Flex y las de Mercado Envíos (las despacha Novaflex desde el mismo depósito); las de FULL no.';
   return h('div', { className: 'table-section fam-ml' },
-    h('div', { className: 'table-section-header' }, h('h2', null, 'Stock publicado en Mercado Libre'),
+    h('div', { className: alertaLinea ? 'stk-aviso' : 'sub-empty', style: { margin: '8px 16px' } },
+      (alertaLinea ? '⚠ ' : '') + lineaResumen + ' ',
+      h('button', { type: 'button', className: 'link-btn', 'aria-expanded': abierto, onClick: alternar }, abierto ? 'Ocultar detalle' : 'Ver detalle')),
+    abierto && h(React.Fragment, null,
+    h('div', { className: 'table-section-header' }, h('h2', null, 'Stock publicado en Mercado Libre ',
+        h('span', { className: 'muted', title: ayuda, 'aria-label': ayuda, role: 'img', style: { cursor: 'help', fontSize: '0.8em' } }, 'ⓘ')),
       h('span', { className: 'muted' }, 'Flex en el panel: ' + flexLocal + ' u')),
-    h('div', { className: 'sub-empty', style: { margin: '0 16px 8px' } },
-      'Toda la familia publica el stock del depósito Flex (pack x2 = la mitad, pack x3 = un tercio). En las publicaciones con FULL y Flex se actualiza solo el depósito propio: el stock de FULL no se toca. Descuentan las ventas con código Flex y las de Mercado Envíos (las despacha Novaflex desde el mismo depósito); las de FULL no.'),
     h('div', { className: 'repo-form' },
       h('label', { className: 'fam-check' }, h('input', { type: 'checkbox', checked: !!cfg.activo, onChange: ev => setCfg('activo', ev.target.checked) }), ' Actualizar automático después de cada venta'),
       h('label', null, 'Margen de seguridad (u)', h('input', { type: 'number', min: 0, value: cfg.margen || 0, onChange: ev => setCfg('margen', Math.max(0, Number(ev.target.value) || 0)) })),
@@ -5895,7 +5921,7 @@ function StockFamiliaML({ famSel, flexLocal }) {
         h('td', null, x.flexEnFull ? 'Flex (además FULL: ' + x.full + ' u)' : x.logistica === 'fulfillment' ? 'FULL' : (x.logistica || '—')),
         h('td', null, x.actual == null ? '—' : x.actual),
         h('td', null, x.objetivo == null ? '—' : x.objetivo),
-        h('td', { className: x.error ? 'hoy-mal' : 'muted' }, x.accion + (x.error ? ': ' + x.error : ''))))))));
+        h('td', { className: x.error ? 'hoy-mal' : 'muted' }, x.accion + (x.error ? ': ' + x.error : '')))))))));
 }
 
 function TransitoStock({ p, r, updateEnvio, updateMovFlex, famSel, addReposicion, updateMovFull, removeMovFull }) {
@@ -6198,7 +6224,9 @@ function StockPanel({
   const productosV = grupos.map(g => g.virtual);
   const familias = agruparFamiliasStock(grupos);
   const [solapa, setSolapa] = useState('disponible');
-  const [verDetalleStock, setVerDetalleStock] = useState(false);
+  const CLAVE_DETALLE_STOCK = 'jopex_ui_stock_detalle_abierto';
+  const [verDetalleStock, setVerDetalleStock] = useState(() => { try { return window.localStorage.getItem(CLAVE_DETALLE_STOCK) === '1'; } catch (e) { return false; } });
+  const recordarDetalleStock = abrir => { try { window.localStorage.setItem(CLAVE_DETALLE_STOCK, abrir ? '1' : '0'); } catch (e) {} };
   const [envioAbierto, setEnvioAbierto] = useState(null);
   const [selInterno, setSelInterno] = useState(STOCK_PRODUCTOS_INICIAL[0]?.id || null);
   // La selección del menú lateral manda; si no hay, vale la interna.
@@ -6551,7 +6579,7 @@ function StockPanel({
   h('div', { className: 'stock-solapas' },
     [['disponible', 'Stock disponible'], ['transito', 'Stock en tránsito']].map(([k, t]) => h('button', { key: k, type: 'button', className: 'stock-solapa' + (solapa === k ? ' stock-solapa-activa' : ''), onClick: () => setSolapa(k) }, t))),
   solapa === 'transito' ? h(TransitoStock, { p: seleccionado, r: rSeleccionado, updateEnvio, updateMovFlex, famSel, addReposicion, updateMovFull, removeMovFull }) : React.createElement('details', { className: 'stock-detalle-plegado', open: verDetalleStock, onToggle: e => setVerDetalleStock(e.currentTarget.open) },
-  h('summary', null, '¿De dónde sale cada número? · conteos, depósitos, publicaciones y modelo'),
+  h('summary', { onClick: () => recordarDetalleStock(!verDetalleStock) }, '¿De dónde sale cada número? · conteos, depósitos, publicaciones y modelo'),
   
   h(UbicacionesStock, { seleccionado, famSel, setCampo }),
   famSel && h(StockFamiliaML, { famSel, flexLocal: calcularUbicacionesStock(famSel.virtual).flexStock }),
