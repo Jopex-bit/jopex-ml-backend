@@ -6225,6 +6225,8 @@ function StockPanel({
   const familias = agruparFamiliasStock(grupos);
   const [solapa, setSolapa] = useState('disponible');
   const CLAVE_DETALLE_STOCK = 'jopex_ui_stock_detalle_abierto';
+  const CLAVE_HISTORICO_VENTAS = 'jopex_ui_historico_ventas_abierto';
+  const [verHistoricoVentas, setVerHistoricoVentas] = useState(() => { try { return window.localStorage.getItem(CLAVE_HISTORICO_VENTAS) === '1'; } catch (e) { return false; } });
   const [verDetalleStock, setVerDetalleStock] = useState(() => { try { return window.localStorage.getItem(CLAVE_DETALLE_STOCK) === '1'; } catch (e) { return false; } });
   const recordarDetalleStock = abrir => { try { window.localStorage.setItem(CLAVE_DETALLE_STOCK, abrir ? '1' : '0'); } catch (e) {} };
   const [envioAbierto, setEnvioAbierto] = useState(null);
@@ -6872,8 +6874,10 @@ function StockPanel({
       marginTop: 12
     }
   }, "Pedidos ya confirmados que todavía no despachaste — se restan del Total Disponible. FULL, Depósito propio y Flex se ven y se cargan arriba, en \"Dónde está tu stock\".")),
-  rSeleccionado && h('div', { className: 'sub-block' },
-    h('h3', null, 'Cómo se vendió (histórico)'),
+  // Plegado por defecto (pedido del usuario, 25/12/2026): repite los números del texto "Control:" (mismo período,
+  // misma fuente). Se recuerda en este aparato si lo abrís.
+  rSeleccionado && h('details', { className: 'sub-block', open: verHistoricoVentas, onToggle: e => { const a = e.currentTarget.open; setVerHistoricoVentas(a); try { window.localStorage.setItem(CLAVE_HISTORICO_VENTAS, a ? '1' : '0'); } catch (err) {} } },
+    h('summary', null, h('h3', { style: { display: 'inline' } }, 'Cómo se vendió (histórico)')),
     h('div', { className: 'costo-out-grid', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))' } },
       h(CampoCalculado, { label: 'Vendidas por FULL', value: `${rSeleccionado.vendidasFull} u` }),
       rSeleccionado.flexActivo && h(CampoCalculado, { label: 'Vendidas por Flex', value: `${rSeleccionado.vendidasFlex} u` }),
