@@ -8,7 +8,9 @@ const axios = require('axios');
 // Alimenta el módulo Stock: hoy esas unidades se cargan a mano mes por mes.
 //
 // Solo cuenta órdenes pagadas (excluye canceladas), porque una venta cancelada
-// no consumió stock.
+// no consumió stock. Excepción, solo para el "control" (stock físico): una orden cancelada cuyo envío
+// figura ENTREGADO (reclamo con reembolso) sí sacó el producto; va aparte como rec_full / rec_propias /
+// rec_flex y no entra en el modelo de reposición.
 //
 // GET /api/ventas?meses=24&meses_modelo=6
 //   Lee 24 meses, pero todo lo que usa el modelo de reposición (mensuales, diarias, totales)
@@ -101,12 +103,15 @@ module.exports = (app) => {
       // FULL (fulfillment) descuenta del stock que informa ML.
       // Envío propio (correo/colecta) descuenta de TU depósito.
       // Sin esto no se puede saber de dónde salió cada unidad.
+      // También se leen los envíos de las órdenes canceladas: una venta entregada y cancelada después
+      // (reclamo con reembolso) sí sacó el producto del stock. Esas van al control como rec_<vía>, aparte
+      // de las pagadas, y no entran en el modelo de reposición (25/12/2026).
       const tipoPorShipment = {};
+      const estadoPorShipment = {};
       const idsEnvio = [];
       todas.forEach((o) => {
-        if (!estadosOk.includes(o.status)) return;
         const sid = o.shipping && o.shipping.id;
-        if (sid && !tipoPorShipment[sid]) { tipoPorShipment[sid] = null; idsEnvio.push(sid); }
+        if (sid && !(sid in tipoPorShipment)) { tipoPorShipment[sid] = null; idsEnvio.push(sid); }
       });
       let enviosLeidos = 0, enviosFallidos = 0;
       for (let i = 0; i < idsEnvio.length; i += 5) {
@@ -115,6 +120,7 @@ module.exports = (app) => {
           try {
             const r = await axios.get(`${API}/shipments/${sid}`, { ...auth, timeout: 8000 });
             tipoPorShipment[sid] = r.data?.logistic_type || null;
+            estadoPorShipment[sid] = r.data?.status || null;
             enviosLeidos++;
           } catch (e) {
             enviosFallidos++;
@@ -129,7 +135,22 @@ module.exports = (app) => {
 
       // ---- Agregar por publicación ----
       const porItem = {};
-      let contadasPagadas = 0, ignoradasCanceladas = 0;
+      let contadasPagadas = 0, ignoradasCanceladas = 0, entregadasCanceladas = 0;
+      const itemVacio = (id, titulo) => ({
+        ml_item_id: id,
+        titulo: titulo || null,
+        meses: {},
+        dias: {},
+        unidades_total: 0,
+        unidades_full: 0,      // vendidas y despachadas por FULL
+        unidades_propias: 0,   // vendidas y despachadas por vos (retiro / correo)
+        unidades_flex: 0,      // despachadas por Flex (self_service: sale del depósito del courier)
+        dias_flex: {},
+        control: {},           // toda la ventana: por día, { full, propias, flex, sin_dato, rec_full, rec_propias, rec_flex }
+        dias_propias: {},      // Mercado Envíos tradicional por día (sale de Rodríguez Peña)
+        unidades_sin_dato: 0,
+      });
+      const diaControlVacio = () => ({ full: 0, propias: 0, flex: 0, sin_dato: 0, rec_full: 0, rec_propias: 0, rec_flex: 0 });
       // Desglose por estado: sirve para comparar contra el panel de métricas de ML
       // y entender de dónde sale cualquier diferencia.
       const porEstado = {};
@@ -146,7 +167,27 @@ module.exports = (app) => {
         // La fecha de la orden también se interpreta en hora argentina.
         const fAR = fechaAR(new Date(o.date_created));
         const enModelo = fAR.iso >= desdeModelo;
-        if (!pagada) { if (enModelo) ignoradasCanceladas++; return; }
+        if (!pagada) {
+          if (enModelo) ignoradasCanceladas++;
+          // Cancelada pero entregada: el producto salió (reclamo con reembolso). Solo para el control.
+          // Las que volvieron sin entregarse (not_delivered / returned) no cuentan: el producto volvió.
+          const sidC = o.shipping && o.shipping.id;
+          if (st === 'cancelled' && sidC && estadoPorShipment[sidC] === 'delivered') {
+            const ltC = tipoPorShipment[sidC];
+            const viaC = ltC === 'fulfillment' ? 'full' : ltC === 'self_service' ? 'flex' : ltC ? 'propias' : null;
+            if (viaC) {
+              entregadasCanceladas++;
+              (o.order_items || []).forEach((it) => {
+                const id = it.item?.id;
+                if (!id) return;
+                const x = porItem[id] || (porItem[id] = itemVacio(id, it.item?.title));
+                x.control[fAR.iso] = x.control[fAR.iso] || diaControlVacio();
+                x.control[fAR.iso]['rec_' + viaC] += Number(it.quantity) || 0;
+              });
+            }
+          }
+          return;
+        }
         if (enModelo) contadasPagadas++;
         const claveMes = fAR.anio + '-' + String(fAR.mes).padStart(2, '0');
         const claveDia = fAR.iso;
@@ -154,28 +195,13 @@ module.exports = (app) => {
         (o.order_items || []).forEach((it) => {
           const id = it.item?.id;
           if (!id) return;
-          if (!porItem[id]) {
-            porItem[id] = {
-              ml_item_id: id,
-              titulo: it.item?.title || null,
-              meses: {},
-              dias: {},
-              unidades_total: 0,
-              unidades_full: 0,      // vendidas y despachadas por FULL
-              unidades_propias: 0,   // vendidas y despachadas por vos (retiro / correo)
-              unidades_flex: 0,      // despachadas por Flex (self_service: sale del depósito del courier)
-              dias_flex: {},
-              control: {},           // toda la ventana: por día, { full, propias, flex, sin_dato }
-              dias_propias: {},      // Mercado Envíos tradicional por día (sale de Rodríguez Peña)
-              unidades_sin_dato: 0,
-            };
-          }
+          if (!porItem[id]) porItem[id] = itemVacio(id, it.item?.title);
           const q = Number(it.quantity) || 0;
           const sid = o.shipping && o.shipping.id;
           const lt = sid ? tipoPorShipment[sid] : null;
           const via = lt === 'fulfillment' ? 'full' : lt === 'self_service' ? 'flex' : lt ? 'propias' : 'sin_dato';
           const x = porItem[id];
-          x.control[claveDia] = x.control[claveDia] || { full: 0, propias: 0, flex: 0, sin_dato: 0 };
+          x.control[claveDia] = x.control[claveDia] || diaControlVacio();
           x.control[claveDia][via] += q;
           if (via === 'flex') x.dias_flex[claveDia] = (x.dias_flex[claveDia] || 0) + q;
           if (via === 'propias') x.dias_propias[claveDia] = (x.dias_propias[claveDia] || 0) + q;
@@ -258,6 +284,8 @@ module.exports = (app) => {
         ordenes_leidas: todas.length,
         ordenes_pagadas: contadasPagadas,
         ordenes_ignoradas: ignoradasCanceladas,
+        // Canceladas después de entregadas (reclamo con reembolso): van al control como rec_<vía>.
+        ordenes_entregadas_canceladas: entregadasCanceladas,
         unidades_contadas: unidadesContadas,
         // Para comparar contra el panel de métricas de Mercado Libre:
         comparacion: {

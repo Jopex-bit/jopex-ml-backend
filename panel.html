@@ -1500,13 +1500,16 @@ function fechaHoraCorta(iso) {
 // la publicación "principal": la que ya los tiene cargados, o la primera.
 // Historial de ventas para el control (recibido − vendido), por día y por vía, en unidades físicas.
 // Solo sirve si todas las publicaciones de ML del grupo lo tienen; si falta alguna, se usa el cálculo anterior.
+// rec_*: ventas canceladas DESPUÉS de entregadas (reclamo con reembolso). El producto salió igual, así que
+// cuentan como salida en el control del stock físico, pero no como demanda (25/12/2026).
+const CLAVES_CONTROL = ['full', 'propias', 'flex', 'sin_dato', 'rec_full', 'rec_propias', 'rec_flex'];
 function sumarControl(lista) {
   const deML = lista.filter(x => x.p.mlItemId);
   if (!deML.length || deML.some(x => !x.p.ventasControlDesde)) return { ventasControl: [], ventasControlDesde: '' };
   const dias = {};
   deML.forEach(({ p, factor }) => (p.ventasControl || []).forEach(d => {
-    const a = dias[d.fecha] || (dias[d.fecha] = { fecha: d.fecha, full: 0, propias: 0, flex: 0, sin_dato: 0 });
-    ['full', 'propias', 'flex', 'sin_dato'].forEach(k => { a[k] += (Number(d[k]) || 0) * factor; });
+    const a = dias[d.fecha] || (dias[d.fecha] = { fecha: d.fecha, full: 0, propias: 0, flex: 0, sin_dato: 0, rec_full: 0, rec_propias: 0, rec_flex: 0 });
+    CLAVES_CONTROL.forEach(k => { a[k] += (Number(d[k]) || 0) * factor; });
   }));
   return {
     ventasControl: Object.keys(dias).sort().map(f => dias[f]),
@@ -5240,7 +5243,11 @@ function calcularUbicacionesStock(p) {
   const flexCorte = p.flexFechaConteo || '';
   const flexBase = Number(p.flexConteo) || 0;
   const flexActivo = !!(flexCorte || flexDesdeMov);
-  const flexDesde = flexCorte || flexDesdeMov;
+  // Flex arranca con el PRIMER envío al depósito del courier, no con la fecha del conteo (corrección 25/12/2026:
+  // con el conteo del 01/12 las ventas Flex del 03/11 al 30/11, que despachó Novaflex, se sumaban a Rodríguez Peña).
+  // Si el conteo es anterior al primer envío, manda el conteo.
+  const primerEnvioFlex = movs.filter(m => m.tipo === 'envio').map(m => m.fecha).sort()[0] || flexDesdeMov;
+  const flexDesde = [primerEnvioFlex, flexCorte].filter(Boolean).sort()[0] || '';
   const ventasFlexDesde = !flexActivo ? 0 : (p.ventasDiariasFlex || []).filter(d => d.fecha > flexCorte).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
   // Las ventas por Mercado Envíos también las despacha el courier de Flex (Novaflex) desde su depósito
   // (dato del usuario, 17/12/2026): desde que arrancó Flex para el SKU salen de Flex, no de Rodríguez Peña.
@@ -5282,12 +5289,20 @@ function calcularUbicacionesStock(p) {
   const usaControl = !!(p.ventasControlDesde && primerLote);
   const ventasDelControl = usaControl ? (p.ventasControl || []).filter(d => d.fecha >= primerLote) : [];
   const sumaVia = (k, desde) => ventasDelControl.filter(d => !desde || d.fecha >= desde).reduce((t, d) => t + (Number(d[k]) || 0), 0);
+  // Salidas físicas por vía: ventas pagadas + las canceladas después de entregadas (rec_*: el producto salió).
+  const salidasVia = (k, desde) => sumaVia(k, desde) + sumaVia('rec_' + k, desde);
   const controlIncompleto = usaControl && p.ventasControlDesde > primerLote;
-  const vendidasFull = usaControl ? sumaVia('full') : Number(p.vendidasFull) || 0;
+  const vendidasFull = usaControl ? salidasVia('full') : Number(p.vendidasFull) || 0;
   // Las ventas por self_service anteriores al arranque de Flex fueron despacho propio desde tu depósito.
-  const vendidasFlexTotal = usaControl ? sumaVia('flex') : Number(p.vendidasFlex) || 0;
-  const vendidasFlexReales = !flexActivo ? 0 : usaControl ? sumaVia('flex', flexDesde) : (p.ventasDiariasFlex || []).filter(d => d.fecha >= flexDesde).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
-  const vendidasPropias = (usaControl ? sumaVia('propias') : Number(p.vendidasPropias) || 0) + Math.max(0, vendidasFlexTotal - vendidasFlexReales);
+  const vendidasFlexTotal = usaControl ? salidasVia('flex') : Number(p.vendidasFlex) || 0;
+  const vendidasFlexReales = !flexActivo ? 0 : usaControl ? salidasVia('flex', flexDesde) : (p.ventasDiariasFlex || []).filter(d => d.fecha >= flexDesde).reduce((t, d) => t + (Number(d.unidades) || 0), 0);
+  // Mercado Envíos tradicional (correo / colecta): sale de Rodríguez Peña solo ANTES de que arranque Flex;
+  // desde el primer envío a Flex lo despacha Novaflex desde su depósito (dato del usuario, 17/12/2026), así que
+  // no se descuenta de Rodríguez Peña (ya salió de ahí con el envío a Flex).
+  const vendidasMETotal = usaControl ? salidasVia('propias') : Number(p.vendidasPropias) || 0;
+  const vendidasMENovaflex = usaControl && flexActivo ? salidasVia('propias', flexDesde) : 0;
+  const vendidasPropias = vendidasMETotal - vendidasMENovaflex + Math.max(0, vendidasFlexTotal - vendidasFlexReales);
+  const vendidasConReclamo = usaControl ? ['rec_full', 'rec_propias', 'rec_flex'].reduce((t, k) => t + sumaVia(k), 0) : 0;
   // Depósito = lo recibido, menos lo que mandaste a FULL, menos lo que despachaste vos.
   const depositoSugerido = Math.max(0, recibidasTotal - despachadoAFullTotal - vendidasPropias - movs.reduce((t, m) => t + signo(m), 0));
   // Control de coherencia: no podés vender por FULL más de lo que mandaste a FULL.
@@ -5296,7 +5311,7 @@ function calcularUbicacionesStock(p) {
 
   // ---- Control de consistencia ----
   // Lo que recibiste menos lo que vendiste debería igualar la suma de los lugares.
-  const vendidoTotal = usaControl ? ['full', 'propias', 'flex', 'sin_dato'].reduce((t, k) => t + sumaVia(k), 0) : (p.ventasMensuales || []).reduce((s, m) => s + (Number(m.unidades) || 0), 0);
+  const vendidoTotal = usaControl ? CLAVES_CONTROL.reduce((t, k) => t + sumaVia(k), 0) : (p.ventasMensuales || []).reduce((s, m) => s + (Number(m.unidades) || 0), 0);
   const deberiaHaber = recibidasTotal - vendidoTotal;
   const hayContado = stockFull + enDepositoPropio + flexStock + enCaminoAFull + enCaminoAFlex;
   const descuadre = hayContado - deberiaHaber;
@@ -5334,6 +5349,9 @@ function calcularUbicacionesStock(p) {
     depositoSugerido,
     vendidasFull,
     vendidasPropias,
+    vendidasMETotal,
+    vendidasMENovaflex,
+    vendidasConReclamo,
     faltaDespachoFull,
     vendidoTotal,
     deberiaHaber,
@@ -5783,7 +5801,7 @@ function UbicacionesStock({ seleccionado, famSel, setCampo }) {
       u.flexActivo && h(FilaUbicacionSecundaria, { titulo: 'En camino a Flex', valor: u.enCaminoAFlex })),
     u.recibidasTotal > 0 && h('div', { className: 'sub-empty', style: { marginTop: 10 } },
       h('b', null, 'Control: '), 'recibiste ' + u.recibidasTotal + ' u y vendiste ' + u.vendidoTotal +
-      ' u' + (u.controlDesde ? ' desde que llegó el primer lote, el ' + u.controlDesde.split('-').reverse().join('/') : '') + ' (' + u.vendidasFull + ' por FULL, ' + u.vendidasPropias + ' por envío propio' + (u.flexActivo ? ', ' + u.vendidasFlex + ' por Flex' : '') + '), así que deberían quedar ' + u.deberiaHaber +
+      ' u' + (u.controlDesde ? ' desde que llegó el primer lote, el ' + u.controlDesde.split('-').reverse().join('/') : '') + ' (' + u.vendidasFull + ' por FULL, ' + u.vendidasPropias + ' por envío propio desde Rodríguez Peña' + (u.vendidasMENovaflex > 0 ? ', ' + u.vendidasMENovaflex + ' por Mercado Envíos despachadas por Novaflex' : '') + (u.flexActivo ? ', ' + u.vendidasFlex + ' por Flex' : '') + (u.vendidasConReclamo > 0 ? '; incluye ' + u.vendidasConReclamo + ' u entregadas que después se cancelaron por reclamo' : '') + '), así que deberían quedar ' + u.deberiaHaber +
       ' u. Entre los lugares de arriba hay ' + u.hayContado + ' u. ' +
       (u.descuadre === 0 ? 'Cuadra.' : (u.descuadre > 0 ? 'Sobran ' + u.descuadre + ' u — puede faltar cargar ventas o algún lote está contado de más.' : 'Faltan ' + Math.abs(u.descuadre) + ' u — puede faltar cargar un lote, o hubo roturas, muestras o pérdidas.')) +
       (u.controlIncompleto ? ' Ojo: las ventas se leen recién desde el ' + u.controlHistorialDesde.split('-').reverse().join('/') + ', después de que llegó el primer lote, así que la diferencia puede no ser real.' : '')));
