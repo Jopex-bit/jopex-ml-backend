@@ -13,7 +13,8 @@ const axios = require('axios');
 //
 // Cálculo (la misma regla que el panel, módulo Stock > tarjeta Flex):
 //   Flex = conteo Flex + envíos que llegaron − devoluciones − ventas Flex y Mercado Envíos
-//          (ventas en collares: pack x2 = 2, pack x3 = 3) − margen
+//          (ventas en collares: pack x2 = 2, pack x3 = 3) − pérdidas en Flex posteriores al conteo − margen
+//   (las pérdidas en Flex anteriores al conteo ya quedaron dentro de lo contado; 25/12/2026)
 //   Publicado por SKU = piso(Flex / unidades del pack)
 // De qué depósito sale cada venta lo define el código de ML (logistic_type del envío), el mismo
 // que usa el bot (regla del usuario, 30/11/2026):
@@ -173,11 +174,15 @@ module.exports = (app) => {
     if (!corte && !desdeMov) throw new Error('La familia no tiene datos de Flex (ni conteo ni envíos a Flex): no se puede calcular.');
     const base = num(prim.flexConteo);
     const movNeto = movs.filter(m => m.fecha > corte && m.estado !== 'enCamino').reduce((t, m) => t + signo(m), 0);
+    // Pérdidas registradas en el panel para el depósito Flex, posteriores al conteo: bajan lo publicado.
+    const perdidasFlex = (prim.perdidas || [])
+      .filter(x => x.deposito === 'flex' && x.fecha && x.fecha > corte && num(x.unidades) > 0)
+      .reduce((t, x) => t + num(x.unidades), 0);
 
     const c = await ctx();
     const v = await ventasFlex(c, miembros, corte || desdeMov, !corte);
     const margen = Math.max(0, num(cfg.margen));
-    const flexReal = Math.max(0, base + movNeto - v.unidades);
+    const flexReal = Math.max(0, base + movNeto - v.unidades - perdidasFlex);
     const pool = Math.max(0, flexReal - margen);
 
     const publicaciones = [];
@@ -255,7 +260,7 @@ module.exports = (app) => {
 
     const reporte = {
       familia: nombre, generado_en: new Date().toISOString(), motivo, aplicado: !!aplicar, solo_item: soloItem,
-      flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, real: flexReal, margen, publicado: pool },
+      flex: { conteo: base, fecha_conteo: corte || null, envios_y_devoluciones: movNeto, ventas_flex: v.unidades, perdidas: perdidasFlex, real: flexReal, margen, publicado: pool },
       ventas_flex_detalle: v.detalle, // incluye las de Mercado Envíos (salen del mismo depósito)
       publicaciones,
     };
